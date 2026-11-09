@@ -741,49 +741,64 @@ def nominals_fast(sc0, K):
 
 
 def seg_tubes(sc, psis, x, pairs, deltas, N, M, cap=150.0):
-    """Corridor re-plan that is safe at ALL times, not just at timesteps.
-    Ball radius at step k = half the smallest surplus over delta of the
-    reference's closest approach on the two segments touching k (min over
-    partners). Deviations inside the balls interpolate linearly over a step,
-    so the actual relative path stays within (eps_j + eps_l) of the reference
-    relative path, which clears delta + that amount on every segment.
-    Returns (fuel, rs) or (None, reason)."""
+    """Segment-safe ball corridors with one reusable parameterized SOCP.
+
+    Keep the existing half-surplus radii and every free-node cap. Build one
+    model, then update boundary states, centers and radii for each payload.
+    q=F/m makes the dynamics matrix common to unequal payload masses; multiplying
+    each independent objective by its positive mass recovers the native fuel.
+    Returns (fuel, rs list) or (None, reason), as before. Model reuse is local
+    to this call; no mutable optimizer is shared across scenarios or threads.
+    """
     import cvxpy as cp
-    import route2_multi as r2
-    eps = [np.full(N + 1, cap) for _ in range(M)]
-    for (j, l) in pairs:
-        dist, _ = _seg_closest(x[j] - x[l])
-        sur = dist - deltas[j][l]                       # per segment
-        pt = np.full(N + 1, np.inf)
-        pt[:-1] = np.minimum(pt[:-1], sur)
-        pt[1:] = np.minimum(pt[1:], sur)
-        half = 0.5 * pt
+    import scipy.sparse as spr
+
+    X = np.asarray(x, dtype=float)
+    clearance = np.asarray(deltas, dtype=float)
+    eps = np.full((M, N + 1), cap, dtype=float)
+    for j, l in pairs:
+        dist, _ = _seg_closest(X[j] - X[l])
+        surplus = dist - clearance[j, l]
+        point = np.full(N + 1, np.inf)
+        point[:-1] = np.minimum(point[:-1], surplus)
+        point[1:] = np.minimum(point[1:], surplus)
+        half = 0.5 * point
         eps[j] = np.minimum(eps[j], half)
         eps[l] = np.minimum(eps[l], half)
-    worst = min(float(e[1:N].min()) for e in eps)
+    worst = float(eps[:, 1:N].min())
     if worst < -1e-6:
         return None, f"reference segment dips below delta ({worst:.2f} m)"
-    fuel, rs = 0.0, []
-    for j in range(M):
-        A, b = _dyn_sparse(sc, psis, j, N)
-        z = cp.Variable(9 * N + 6)
-        R = cp.reshape(z[:3 * (N + 1)], (N + 1, 3), order="C")
-        cons = [A @ z == b]
-        # Every free step is constrained, with radius min(half surplus, cap).
-        # (Skipping the capped steps was unsafe: a payload with no partner
-        # within 2 cap of surplus was then unconstrained there and could
-        # swing back into another payload's corridor.)
-        ks = np.arange(1, N)
-        cons.append(cp.norm(R[ks] - np.asarray(x[j])[ks], 2, axis=1)
-                    <= np.clip(eps[j][ks], 0.0, cap))
-        Fz = cp.reshape(z[6 * (N + 1):], (N, 3), order="C")
-        prob = cp.Problem(cp.Minimize(cp.sum(cp.norm(Fz, 2, axis=1))), cons)
-        prob.solve(solver="CLARABEL")
-        if prob.status not in ("optimal", "optimal_inaccurate"):
-            return None, f"payload {j} {prob.status}"
-        fuel += float(prob.value)
-        rs.append(np.asarray(z.value[:3 * (N + 1)]).reshape(N + 1, 3))
-    return fuel, rs
+    eps = np.clip(eps, 0.0, cap)
+
+    # Change only force coordinates from F to acceleration q=F/m.
+    A, b = _dyn_sparse(sc, psis, 0, N)
+    scaling = np.ones(9 * N + 6)
+    scaling[6 * (N + 1):] = sc.payloads[0].m
+    common = A @ spr.diags(scaling)
+    z = cp.Variable(9 * N + 6)
+    R = cp.reshape(z[:3 * (N + 1)], (N + 1, 3), order="C")
+    q = cp.reshape(z[6 * (N + 1):], (N, 3), order="C")
+    boundary = cp.Parameter(12)
+    center = cp.Parameter((N - 1, 3))
+    radius = cp.Parameter(N - 1, nonneg=True)
+    rhs = cp.hstack([boundary, np.zeros(len(b) - 12)])
+    problem = cp.Problem(cp.Minimize(cp.sum(cp.norm(q, 2, axis=1))),
+                         [common @ z == rhs,
+                          cp.norm(R[1:N] - center, 2, axis=1) <= radius])
+    assert problem.is_dpp()
+    fuel, paths = 0.0, []
+    for j, payload in enumerate(sc.payloads):
+        boundary.value = np.concatenate([payload.x0.r, payload.x0.v,
+                                         payload.xf.r, payload.xf.v])
+        center.value = X[j, 1:N]
+        radius.value = eps[j, 1:N]
+        problem.solve(solver="CLARABEL", warm_start=False)
+        if problem.status not in ("optimal", "optimal_inaccurate"):
+            return None, f"payload {j} {problem.status}"
+        fuel += payload.m * float(problem.value)
+        # Copy before the next solve overwrites the reusable variable's value.
+        paths.append(np.asarray(R.value).copy())
+    return fuel, paths
 
 
 def split_plane_rounds(sc, psis, P, pairs, tg, deltas, K, M, rounds=10,

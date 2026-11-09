@@ -114,7 +114,7 @@ def run_full_lbfgs_instance(sc,psis,refs,deltas,*,seed=0,budget=80.,
     return row
 
 
-def run_alternating_instance(sc,psis,refs,deltas,*,budget=80.,iters=20,lower=None):
+def run_alternating_instance(sc,psis,refs,deltas,*,budget=80.,iters=20,lower=None,relative_fuel_tol=1e-3):
     """Run the original joint iterative-plane algorithm and verify saved nodes."""
     if not np.isfinite(budget) or budget<=0 or iters<1:
         raise ValueError('alternating budget must be positive and iterations >= 1')
@@ -123,11 +123,12 @@ def run_alternating_instance(sc,psis,refs,deltas,*,budget=80.,iters=20,lower=Non
     row=dict(J_alternation=None,J_alternation_safe=None,safe_alternation=False,
              alternation_status='no_result',alt_iters=0,alt_capped=False,
              alternating_budget=float(budget),alternating_iterations=iters,
+             alternating_relative_fuel_tol=float(relative_fuel_tol),
              alternating_budget_scope='checked after each joint SOCP; individual solves can exceed budget')
     start=time.perf_counter()
     try:
         result=planes.alternate_capped(sc,psis,pairs,refs,deltas,iters=iters,
-                                       budget=budget,return_details=True)
+                                       budget=budget,return_details=True,relative_fuel_tol=relative_fuel_tol)
         row.update(alt_iters=result['iterations'],alt_capped=result['capped'],
                    alternation_status=result['status'])
         if result['fuel'] is not None and result['positions'] is not None:
@@ -218,7 +219,7 @@ def headroom_schedule(N,dt,peak,*,variable=False,ramp_seconds=50.):
 
 def run_inflation_instance(sc,psis,refs,deltas,*,profile='gauss',inflation_sigma=1.5,lower=None,
                            headroom=60.,variable_headroom=False,headroom_ramp_seconds=50.,mass_based_push=False,local_tent_width_seconds=None,
-                           gated_tent=False,seg_tubes=False,gated_budget=120.,gated_window=5):
+                           gated_tent=False,seg_tubes=False,gated_budget=120.,gated_window=5,gated_engine="auto"):
     """Run inflation and original tubes on a prepared shared instance.
 
     Return inflation metrics only; do not generate scenarios or run group repair.
@@ -246,6 +247,7 @@ def run_inflation_instance(sc,psis,refs,deltas,*,profile='gauss',inflation_sigma
              headroom_ramp_seconds=float(headroom_ramp_seconds) if variable_headroom else 0.,
              mass_based_push=bool(mass_based_push),gated_tent=bool(gated_tent),
              gated_window=int(gated_window) if gated_tent else None,
+             tube_optimizer='reusable_parameterized_socp' if seg_tubes else 'legacy_node_socp',
              tube_type='segment' if seg_tubes else 'node',
              local_tent_width_units='seconds',
              local_tent_width_nodes=float(local_tent_width_seconds/sc.dt) if local_tent_width_seconds is not None else None,
@@ -269,7 +271,7 @@ def run_inflation_instance(sc,psis,refs,deltas,*,profile='gauss',inflation_sigma
                 X,gate=gt.deconflict(rbar,pairs,targets,
                                      masses=[p.m for p in sc.payloads] if mass_based_push else None,
                                      variant='gated',budget_s=gated_budget,deltas=deltas,
-                                     segment_aware=True,window=gated_window)
+                                     segment_aware=True,window=gated_window,engine=gated_engine)
                 centers=None if X is None else [x for x in X]
                 sweeps,residual=gate['sweeps'],gate['worst']
             elif profile == 'tent' and (mass_based_push or local_tent_width_seconds is not None):
@@ -286,7 +288,7 @@ def run_inflation_instance(sc,psis,refs,deltas,*,profile='gauss',inflation_sigma
                         headroom_first_movable_m=float(extra[2]),
                         headroom_last_movable_m=float(extra[N-1]))
             if gate is not None:
-                detail.update(gate_status=gate['status'],
+                detail.update(gate_status=gate['status'],gate_engine=gate.get('engine','numpy'),
                               gate_segment_aware=gate['segment_aware'],
                               gate_merit_version=gate['merit_version'],
                               gate_node_phi_final=gate['node_phi_final'],
@@ -421,11 +423,11 @@ def run_groupnlp_instance(sc,psis,refs,deltas,*,seed=0,group_size=4,
 def run_sigma_sweep(M,seed,N,tf,*,layout='random_seq',profile='gauss',ring_radius=None,
                  inflation_sigmas=(1.5,),
                  group_size=4,group_budget=80.,refine_group=True,group_fuel_weight=.05,group_inner_iterations=30,
-                 alternating=True,alternating_budget=80.,alternating_iters=20,
+                 alternating=True,alternating_budget=80.,alternating_iters=20,alternating_relative_fuel_tol=1e-3,
                  full_lbfgs=True,full_lbfgs_budget=80.,full_lbfgs_clearance=0.,
                  full_lbfgs_maxiter=90,full_lbfgs_stages=12,tent_only=False,
                  headroom=60.,variable_headroom=False,headroom_ramp_seconds=50.,mass_based_push=False,local_tent_width_seconds=None,
-                 gated_tent=False,seg_tubes=False,gated_budget=120.,gated_window=5):
+                 gated_tent=False,seg_tubes=False,gated_budget=120.,gated_window=5,gated_engine="auto"):
     headroom_schedule(N,tf/N,headroom,variable=variable_headroom,ramp_seconds=headroom_ramp_seconds)
     if tent_only:
         profile='tent'
@@ -500,7 +502,7 @@ def run_sigma_sweep(M,seed,N,tf,*,layout='random_seq',profile='gauss',ring_radiu
             headroom=headroom,variable_headroom=variable_headroom,
             headroom_ramp_seconds=headroom_ramp_seconds,
             mass_based_push=mass_based_push,local_tent_width_seconds=local_tent_width_seconds,
-            gated_tent=gated_tent,seg_tubes=seg_tubes,gated_budget=gated_budget,gated_window=gated_window))
+            gated_tent=gated_tent,seg_tubes=seg_tubes,gated_budget=gated_budget,gated_window=gated_window,gated_engine=gated_engine))
     if not tent_only:
         row.update(run_groupnlp_instance(sc,psis,refs,deltas,seed=seed,
                    group_size=group_size,group_budget=group_budget,refine_group=refine_group,
@@ -512,7 +514,7 @@ def run_sigma_sweep(M,seed,N,tf,*,layout='random_seq',profile='gauss',ring_radiu
                    group_tubes_status='disabled',t_group_tubes=None,t_group_tubes_total=None)
     if alternating:
         row.update(run_alternating_instance(sc,psis,refs,deltas,budget=alternating_budget,
-                                             iters=alternating_iters,lower=lower))
+                                             iters=alternating_iters,lower=lower,relative_fuel_tol=alternating_relative_fuel_tol))
     else:
         row.update(J_alternation=None,J_alternation_safe=None,safe_alternation=False,
                    alternation_status='disabled',t_alternation=None,alt_iters=0,alt_capped=False)
@@ -574,6 +576,8 @@ def main():
     parser.add_argument('--gated-tent',action='store_true',
                         help='Segment-aware gated tent (studies/gated_tent.py): node and between-node corrections accepted using a window-max nonmonotone gate (default window 5), with halving and gradient fallback; requires segment clearance before returning a reference. Implies --profile tent; combine with --mass-based-push for mass weighting')
     parser.add_argument('--gated-window',type=int,default=5,help='Number of accepted scores in the gated-tent reference maximum (default: 5; use 1 for the monotone gate)')
+    parser.add_argument('--gated-engine',choices=('auto','numpy','numba'),default='auto',
+                        help='Gated-tent engine: auto uses optional Numba kernels; numpy uses the original path')
     parser.add_argument('--gated-budget',type=float,default=120.,help='Gated-tent time budget per relaxation in seconds (default: 120)')
     parser.add_argument('--seg-tubes',action='store_true',
                         help='Use segment-sized tubes (radius = half the smallest segment surplus over delta; safe between nodes) instead of the original node tubes')
@@ -593,6 +597,8 @@ def main():
                         help='Nonnegative group repair fuel weight versus collision penalties; tube objective unchanged (default: 0.05)')
     parser.add_argument('--alternating-budget','--alt-budget',type=float,default=80.,
                         help='Iterative-plane seconds, checked after each SOCP (default: 80)')
+    parser.add_argument('--alternating-relative-fuel-tol',type=float,default=1e-3,
+                        help='Stop SCP when relative fuel improvement falls below this fraction (default: 0.001 = 0.1%%)')
     parser.add_argument('--alternating-iters',type=int,default=20,help='Maximum iterative-plane SOCP iterations (default: 20)')
     parser.add_argument('--no-alternating',action='store_true',help='Skip the iterative-plane baseline')
     parser.add_argument('--full-lbfgs-budget',type=float,default=80.,help='Full joint pairwise AL-L-BFGS budget in seconds (default: 80)')
@@ -628,6 +634,8 @@ def main():
         parser.error('--group-inner-iterations must be a positive integer')
     if not np.isfinite(args.group_fuel_weight) or args.group_fuel_weight < 0:
         parser.error("--group-fuel-weight must be finite and nonnegative")
+    if not np.isfinite(args.alternating_relative_fuel_tol) or args.alternating_relative_fuel_tol<=0:
+        parser.error('--alternating-relative-fuel-tol must be positive and finite')
     if not np.isfinite(args.alternating_budget) or args.alternating_budget<=0 or args.alternating_iters<1:
         parser.error('Require positive finite --alternating-budget and --alternating-iters >= 1')
     if not np.isfinite(args.full_lbfgs_budget) or args.full_lbfgs_budget<=0 or not np.isfinite(args.full_lbfgs_clearance) or args.full_lbfgs_clearance<0 or args.full_lbfgs_maxiter<1 or args.full_lbfgs_stages<1:
@@ -645,21 +653,21 @@ def main():
     for M in args.Ms:
         for seed in args.seeds:
             methods='tent inflation+tubes only' if args.tent_only else 'inflation+tubes versus group, with/without tubes, plus iterative planes and full joint L-BFGS'
-            print(f'M={M} seed={seed}: {methods} (node check)',file=sys.stderr,flush=True)
+            print(f"M={M} seed={seed}: {methods} ({'node + segment check' if SEGMENT_SAFETY else 'node check'})",file=sys.stderr,flush=True)
             try:
                 instance_rows=run_sigma_sweep(M,seed,args.N,args.tf,layout=args.layout,profile=args.profile,
                                  ring_radius=args.ring_radius,inflation_sigmas=args.inflation_sigma,group_size=args.group_size,group_budget=args.group_budget,
                                  refine_group=not args.no_group_tubes,group_fuel_weight=args.group_fuel_weight,
                                  group_inner_iterations=args.group_inner_iterations,
                                  alternating=not args.no_alternating,alternating_budget=args.alternating_budget,
-                                 alternating_iters=args.alternating_iters,
+                                 alternating_iters=args.alternating_iters,alternating_relative_fuel_tol=args.alternating_relative_fuel_tol,
                                  full_lbfgs=not args.no_full_lbfgs,full_lbfgs_budget=args.full_lbfgs_budget,
                                  full_lbfgs_clearance=args.full_lbfgs_clearance,full_lbfgs_maxiter=args.full_lbfgs_maxiter,
                                  full_lbfgs_stages=args.full_lbfgs_stages,tent_only=args.tent_only,
                                  headroom=args.headroom,variable_headroom=args.variable_headroom,
                                  headroom_ramp_seconds=args.headroom_ramp_seconds,
                                  mass_based_push=args.mass_based_push,local_tent_width_seconds=args.local_tent_width_seconds,
-                                 gated_tent=args.gated_tent,seg_tubes=args.seg_tubes,gated_budget=args.gated_budget,gated_window=args.gated_window)
+                                 gated_tent=args.gated_tent,seg_tubes=args.seg_tubes,gated_budget=args.gated_budget,gated_window=args.gated_window,gated_engine=args.gated_engine)
             except Exception as exc:
                 instance_rows=[dict(M=M,seed=seed,inflation_sigma=sigma,verification='nodes_only',
                                     status='setup_error',error=str(exc)) for sigma in args.inflation_sigma]

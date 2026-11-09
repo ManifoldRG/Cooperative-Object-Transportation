@@ -34,14 +34,17 @@ ALT_BUDGET = 600.0
 
 
 def alternate_capped(sc, psis, pairs, refs, deltas, iters=20, budget=ALT_BUDGET,
-                     return_details=False):
+                     return_details=False, *, relative_fuel_tol=1e-3):
     """alternate_pp with a wall-clock budget; returns (best, n_iters, capped).
 
     return_details=True instead returns a dict with fuel (best value),
     positions (M, N+1, 3) of the best iterate, iterations, capped and status
     ('converged', 'iteration_limit', 'budget_capped', 'solver_failed' after at
     least one solve, or 'no_solution'). The budget is checked after each joint
-    SOCP, so a single solve can overrun it."""
+    SOCP, so a single solve can overrun it. The default relative fuel
+    improvement threshold is 1e-3 (0.1%); this is not an optimality gap."""
+    if not np.isfinite(relative_fuel_tol) or relative_fuel_tol <= 0:
+        raise ValueError('relative_fuel_tol must be positive and finite')
     etas = r2.nominal_normals(refs, pairs, sc.N)
     best, best_pos, capped = None, None, False
     status, n_it = "iteration_limit", iters
@@ -66,11 +69,15 @@ def alternate_capped(sc, psis, pairs, refs, deltas, iters=20, budget=ALT_BUDGET,
         if not ok:
             status, n_it = ("solver_failed" if best is not None else "no_solution"), it + 1
             break
-        if best is not None and prob.value > best - 1e-9:
+        previous = best
+        value = float(prob.value)
+        improvement = None if previous is None else (previous - value) / max(abs(previous), 1e-12)
+        if best is None or value < best:
+            best = value
+            best_pos = np.array([np.asarray(r.value) for r, _, _ in rv])
+        if improvement is not None and improvement < relative_fuel_tol:
             status, n_it = "converged", it + 1
             break
-        best = float(prob.value)
-        best_pos = np.array([np.asarray(r.value) for r, _, _ in rv])
         if time.perf_counter() - t0 > budget:
             capped = it + 1 < iters
             status, n_it = ("budget_capped" if capped else "iteration_limit"), it + 1
@@ -83,7 +90,7 @@ def alternate_capped(sc, psis, pairs, refs, deltas, iters=20, budget=ALT_BUDGET,
                     etas[(j, l)][k] = d / n
     if return_details:
         return dict(fuel=best, positions=best_pos, iterations=n_it,
-                    capped=capped, status=status)
+                    capped=capped, status=status, relative_fuel_tolerance=relative_fuel_tol)
     return best, n_it, capped
 
 

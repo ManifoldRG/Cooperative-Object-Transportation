@@ -106,7 +106,7 @@ def _grad_dir(X, M, N, B, m, PI, PJ, TAU, FB, SG=None):
     return D if SG is None else D + _segment_grad_dir(X, m, PI, PJ, SG)
 
 
-def _armijo(X, D, phi, m, PI, PJ, TAU, W, N, gamma0=1.0, c=1e-4, SG=None):
+def _armijo(X, D, phi, m, PI, PJ, TAU, W, N, gamma0=1.0, c=1e-4, SG=None, evaluator=None):
     """Phi(X + gamma D) <= Phi - 2 c gamma E(D) (D = -grad/2, so the
     directional derivative is -2 E(D)). Returns (Xn, phi, worst, gamma, #halvings)
     or None if the finite numerical search fails (not a stationarity proof)."""
@@ -116,7 +116,7 @@ def _armijo(X, D, phi, m, PI, PJ, TAU, W, N, gamma0=1.0, c=1e-4, SG=None):
     gamma, h = gamma0, 0
     while gamma >= 1e-8:
         Xn = X + gamma * D
-        new, nw = _phi(Xn, PI, PJ, TAU, W, N, SG)
+        new, nw = (_phi(Xn, PI, PJ, TAU, W, N, SG) if evaluator is None else evaluator(Xn))
         if new <= phi - 2.0 * c * gamma * dE:
             return Xn, new, nw, gamma, h
         gamma *= 0.5
@@ -266,8 +266,14 @@ def certify(X, pairs, deltas, tol=1e-6):
 def deconflict(rbar, pairs, tgt, masses=None, variant="gated", tol=0.1,
                max_sweeps=5000, budget_s=120.0, max_halvings=8, sigma=1e-4,
                deltas=None, segment_aware=None, segment_buffer=0.1,
-               segment_tol=1e-6, window=5):
+               segment_tol=1e-6, window=5, engine="numpy"):
     """Deconflict nodes and, when enabled, complete linear segments.
+
+    engine="numba" compiles serial pair sweeps and streamed merit/certificates.
+    engine="auto" uses Numba when installed, otherwise NumPy. No fastmath,
+    pair reordering or parallel pair updates are used. Default numpy preserves
+    the existing direct-call behavior.
+
 
     segment_aware defaults to True for gated/jacobi when deltas is supplied.
     Set False to reproduce the node-only merit/sweeps. Raw stays node-only by
@@ -285,6 +291,16 @@ def deconflict(rbar, pairs, tgt, masses=None, variant="gated", tol=0.1,
     search failure is reported as stalled, not as a stationarity certificate.
     This implementation does not assert global collision-free convergence.
     """
+    if engine not in ("numpy", "numba", "auto"):
+        raise ValueError("engine must be numpy, numba or auto")
+    kernels = None
+    if engine != "numpy":
+        try:
+            import gated_tent_numba as kernels
+        except ImportError:
+            if engine == "numba":
+                raise ImportError("Numba engine requires numba and gated_tent_numba")
+
     if isinstance(window, (bool, np.bool_)) or not isinstance(window, (int, np.integer)) or window < 1:
         raise ValueError('window must be a positive integer')
     if variant not in ("raw", "gated", "jacobi"):
@@ -311,22 +327,56 @@ def deconflict(rbar, pairs, tgt, masses=None, variant="gated", tol=0.1,
     if not np.all(np.isfinite(TAU)) or np.any(TAU < 0):
         raise ValueError('node targets must be finite and nonnegative')
     SG = _segment_setup(X, PI, PJ, m, B, deltas, segment_buffer) if segment_aware else None
+
+    empty = np.empty((0, 0), float)
+    seg_target = empty if SG is None else SG['target']
+    seg_weight = empty if SG is None else SG['weight']
+    seg_G = empty if SG is None else SG['G']
+    pair_delta = (np.zeros(len(PI)) if deltas is None else
+                  np.asarray(deltas, float)[PI, PJ])
+    metrics = None
+
+    def evaluate(paths):
+        nonlocal metrics
+        if kernels is None:
+            return _phi(paths, PI, PJ, TAU, W, N, SG)
+        metrics = kernels.merit(paths, PI, PJ, TAU, W, seg_target,
+                                seg_weight, pair_delta, SG is not None)
+        return metrics[0] + metrics[2], metrics[1]
+
+    def armijo(*args, **kwargs):
+        if kernels is not None:
+            kwargs['evaluator'] = evaluate
+        return _armijo(*args, **kwargs)
+
+    def sweep(omega):
+        if kernels is not None:
+            return kernels.sweep(X, PI, PJ, TAU, B, m, omega, FB,
+                                 seg_target, seg_G, SG is not None)
+        args = (X, pairs, TAU, B, m, N, omega, FB, SG)
+        return _sweep(*args)
+
     t0 = time.perf_counter()
-    phi, worst = _phi(X, PI, PJ, TAU, W, N, SG)
-    coincident = int(np.sum(np.linalg.norm(X[PI, 2:N] - X[PJ, 2:N], axis=2) <= _COINCIDE))
+    phi, worst = evaluate(X)
+    coincident = (metrics[5] if kernels is not None else int(np.sum(
+        np.linalg.norm(X[PI, 2:N] - X[PJ, 2:N], axis=2) <= _COINCIDE)))
     hist = [phi]
     envelopes = [phi]
     rises = rejected = halvings = grad_steps = segment_pushes = 0
     gamma = 1.0
     status, sweeps = 'max sweeps', 0
     pinned_bad = False
-    if SG is not None:
+    if SG is not None and kernels is not None:
+        pinned_bad = kernels.pinned_unsafe(X, PI, PJ, pair_delta, segment_tol)
+    elif SG is not None:
         distances = _segment_state(X, PI, PJ, SG)[2]
         pinned = np.linalg.norm(X[PI][:, [0, 1, N]] - X[PJ][:, [0, 1, N]], axis=2)
         pinned_bad = (np.any(distances[:, 0] < SG['delta'] - segment_tol)
                       or np.any(pinned < SG['delta'][:, None] - segment_tol))
 
     def done():
+        if kernels is not None:
+            return worst < tol and (SG is None or metrics[4] >= -segment_tol)
         return worst < tol and (SG is None or np.all(
             _segment_state(X, PI, PJ, SG)[2] >= SG['delta'][:, None] - segment_tol))
 
@@ -343,15 +393,15 @@ def deconflict(rbar, pairs, tgt, masses=None, variant="gated", tol=0.1,
             reference = max(hist[-window:])
             previous_phi = phi
             if variant == 'raw':
-                segment_pushes += _sweep(X, pairs, TAU, B, m, N, 1.0, FB, SG)
-                new, worst = _phi(X, PI, PJ, TAU, W, N, SG)
+                segment_pushes += sweep(1.0)
+                new, worst = evaluate(X)
                 phi = new
             elif variant == 'gated':
                 X0 = X.copy()
                 omega, ok, rejected_full = 1.0, False, False
                 for h in range(max_halvings + 1):
-                    segment_pushes += _sweep(X, pairs, TAU, B, m, N, omega, FB, SG)
-                    new, nw = _phi(X, PI, PJ, TAU, W, N, SG)
+                    segment_pushes += sweep(omega)
+                    new, nw = evaluate(X)
                     step_energy = _energy(X - X0, m)
                     if step_energy > 0.0 and new <= reference - sigma * step_energy:
                         ok = True
@@ -365,7 +415,7 @@ def deconflict(rbar, pairs, tgt, masses=None, variant="gated", tol=0.1,
                 rejected += int(rejected_full)
                 if not ok:
                     D = _grad_dir(X, M, N, B, m, PI, PJ, TAU, FB, SG)
-                    step = _armijo(X, D, phi, m, PI, PJ, TAU, W, N, c=sigma, SG=SG)
+                    step = armijo(X, D, phi, m, PI, PJ, TAU, W, N, c=sigma, SG=SG)
                     if step is None:
                         status = 'stalled (no accepted sweep or gradient step)'
                         break
@@ -376,7 +426,7 @@ def deconflict(rbar, pairs, tgt, masses=None, variant="gated", tol=0.1,
             else:
                 gamma = min(1.0, 2.0 * gamma)
                 D = _grad_dir(X, M, N, B, m, PI, PJ, TAU, FB, SG)
-                step = _armijo(X, D, phi, m, PI, PJ, TAU, W, N,
+                step = armijo(X, D, phi, m, PI, PJ, TAU, W, N,
                                gamma0=gamma, c=sigma, SG=SG)
                 if step is None:
                     status = 'stalled (no accepted gradient step)'
@@ -390,15 +440,25 @@ def deconflict(rbar, pairs, tgt, masses=None, variant="gated", tol=0.1,
             envelopes.append(max(hist[-window:]))
         if status == 'max sweeps' and done():
             status = 'converged'
-    cert = certify(X, pairs, deltas) if deltas is not None else {}
+    if kernels is not None and deltas is not None:
+        margin, lemma, bad = kernels.certificate(X, PI, PJ, pair_delta, 1e-6)
+        cert = dict(seg_margin=margin, lemma_margin=lemma, seg_bad=bad,
+                    seg_certified=bad == 0)
+    else:
+        cert = certify(X, pairs, deltas) if deltas is not None else {}
     if status == 'converged' and SG is not None and not cert['seg_certified']:
         status = 'segment certification failed'
-    node_phi = _phi(X, PI, PJ, TAU, W, N)[0]
+    if kernels is not None:
+        evaluate(X)
+    node_phi = metrics[0] if kernels is not None else _phi(X, PI, PJ, TAU, W, N)[0]
     seg_phi, seg_target_worst, seg_worst = 0.0, None, None
-    if SG is not None:
+    if SG is not None and kernels is not None:
+        seg_phi, seg_target_worst = metrics[2], metrics[3]
+        seg_worst = max(0.0, -metrics[4])
+    elif SG is not None:
         seg_phi, seg_target_worst, dist, _, _, _ = _segment_state(X, PI, PJ, SG)
         seg_worst = float(np.maximum(SG['delta'][:, None] - dist, 0.0).max(initial=0.0))
-    info = dict(variant=variant, sweeps=sweeps, status=status, phi0=hist[0],
+    info = dict(variant=variant, engine="numba" if kernels is not None else "numpy", sweeps=sweeps, status=status, phi0=hist[0],
                 phi_final=phi, worst=worst, t=round(time.perf_counter() - t0, 3),
                 phi_rises=rises, rejected_sweeps=rejected, halvings=halvings,
                 grad_steps=grad_steps, coincident=coincident, sigma=sigma,
