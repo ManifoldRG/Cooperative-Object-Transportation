@@ -801,31 +801,108 @@ def seg_tubes(sc, psis, x, pairs, deltas, N, M, cap=150.0):
     return fuel, paths
 
 
-def split_plane_rounds(sc, psis, P, pairs, tg, deltas, K, M, rounds=10,
-                       D=75.0, mass_split=False):
-    """Split-plane re-plan with re-centered midpoints. The wall directions
-    eta and clearances T' are fixed once from the inflation output P; each
-    round, every pair's split point is re-centered at the midpoint of the
-    previous round's positions and all payloads re-solve independently (in
-    parallel; only paired payloads exchange midpoints). The previous round's
-    trajectories satisfy the new half-walls, so every round is feasible and
-    safe at all times, and each payload's fuel can only decrease. Returns a
-    list of (fuel, rs) per round.
+class _ReusableSplitPlaneModel:
+    """One per-call DPP model shared by all payloads and split rounds.
 
-    mass_split: instead of the midpoint, split each wall entry's slack
-    g - T' (g = eta . (r_j - r_l) at the current positions, g >= T') in
-    proportion to mass: payload j keeps the share lam_j = m_j / (m_j + m_l)
-    of the slack as room to move toward l, so the heavier payload (costlier
-    to displace, since fuel is sum |F| = sum m|a|) gets more room and the
-    lighter one yields. The walls are eta . r_j >= a_j - lam_j (g - T') and
-    eta . r_l <= a_l + lam_l (g - T'), 0 apart by T'. The current positions
-    satisfy both (they sit lam_j (g - T') and lam_l (g - T') inside), so
-    feasibility, continuous-time safety and fuel monotonicity are unchanged.
-    lam = 1/2 recovers the midpoint split exactly."""
-    import cvxpy as cp
-    import route2_multi as r2
-    W = []                                   # (j, l, k, eta, T')
-    for (j, l) in pairs:
+    Walls are grouped by free node. Each node has enough slots for the largest
+    payload wall count; unused slots encode 0 >= -1. No wall is pruned here.
+    Acceleration coordinates make the dynamics common to unequal masses.
+    """
+
+    def __init__(self, sc, psis, reference, indices, K, D, profile=None):
+        import cvxpy as cp
+        import scipy.sparse as spr
+        started = time.perf_counter()
+        self.profile = profile
+        self.K, self.sc = K, sc
+        self.indices = [np.asarray(e, int) for e in indices]
+        counts = np.zeros(K + 1, dtype=int)
+        for e in self.indices:
+            counts = np.maximum(counts, np.bincount(e, minlength=K + 1))
+        self.slots = np.repeat(np.arange(K + 1), counts)
+        offsets = np.cumsum(np.r_[0, counts[:-1]])
+        self.mapping = []
+        for e in self.indices:
+            used = np.zeros(K + 1, dtype=int)
+            mapped = []
+            for node in e:
+                mapped.append(offsets[node] + used[node])
+                used[node] += 1
+            self.mapping.append(np.asarray(mapped, int))
+
+        A, b = _dyn_sparse(sc, psis, 0, K)
+        scaling = np.ones(9 * K + 6)
+        scaling[6 * (K + 1):] = sc.payloads[0].m
+        z = cp.Variable(9 * K + 6)
+        self.R = cp.reshape(z[:3 * (K + 1)], (K + 1, 3), order="C")
+        q = cp.reshape(z[6 * (K + 1):], (K, 3), order="C")
+        self.boundary = cp.Parameter(12)
+        rhs = cp.hstack([self.boundary, np.zeros(len(b) - 12)])
+        constraints = [(A @ spr.diags(scaling)) @ z == rhs]
+        self.normal = self.lower = None
+        if len(self.slots):
+            self.normal = cp.Parameter((len(self.slots), 3))
+            self.lower = cp.Parameter(len(self.slots))
+            constraints.append(cp.sum(cp.multiply(self.normal, self.R[self.slots]), axis=1) >= self.lower)
+        self.center = None
+        if D is not None:
+            self.center = cp.Parameter((K - 2, 3))
+            constraints.append(cp.norm(self.R[2:K] - self.center, 2, axis=1) <= D)
+        self.problem = cp.Problem(cp.Minimize(cp.sum(cp.norm(q, 2, axis=1))), constraints)
+        assert self.problem.is_dpp()
+        self.reference = np.asarray(reference, float)
+        if profile is not None:
+            profile.update(model_build_seconds=time.perf_counter() - started,
+                           canonicalization_seconds=0., parameter_update_seconds=0.,
+                           solve_wall_seconds=0., solver_reported_seconds=0.,
+                           solve_calls=0, models_built=1, wall_slots=len(self.slots))
+        self._compiled = False
+
+    def solve(self, j, normals, lower):
+        started = time.perf_counter()
+        payload = self.sc.payloads[j]
+        self.boundary.value = np.concatenate([payload.x0.r, payload.x0.v,
+                                              payload.xf.r, payload.xf.v])
+        if self.normal is not None:
+            normal_data = np.zeros((len(self.slots), 3))
+            lower_data = np.full(len(self.slots), -1.)
+            normal_data[self.mapping[j]] = normals
+            lower_data[self.mapping[j]] = lower
+            self.normal.value, self.lower.value = normal_data, lower_data
+        if self.center is not None:
+            self.center.value = self.reference[j, 2:self.K]
+        if self.profile is not None:
+            self.profile['parameter_update_seconds'] += time.perf_counter() - started
+        if not self._compiled:
+            started = time.perf_counter()
+            self.problem.get_problem_data('CLARABEL')
+            if self.profile is not None:
+                self.profile['canonicalization_seconds'] += time.perf_counter() - started
+            self._compiled = True
+        started = time.perf_counter()
+        self.problem.solve(solver='CLARABEL', warm_start=False)
+        if self.profile is not None:
+            self.profile['solve_wall_seconds'] += time.perf_counter() - started
+            self.profile['solver_reported_seconds'] += self.problem.solver_stats.solve_time or 0.
+            self.profile['solve_calls'] += 1
+        if self.problem.status not in ('optimal', 'optimal_inaccurate'):
+            return None, self.problem.status
+        return payload.m * float(self.problem.value), np.asarray(self.R.value).copy()
+
+
+def split_plane_rounds(sc, psis, P, pairs, tg, deltas, K, M, rounds=10,
+                       D=75.0, mass_split=False, profile=None):
+    """Independent split-plane rounds, sharing one model across all payloads.
+
+    Normals/clearances are fixed from P; split offsets are re-centered per round.
+    mass_split allocates slack in proportion to mass; otherwise it is halved.
+    D bounds displacement when distant pairs are pruned; D=None keeps all pairs.
+    The wall geometry, rounds and objective match the original implementation.
+    Optional profile records setup, compilation and solve times separately.
+    """
+    started = time.perf_counter()
+    W = []
+    for j, l in pairs:
         dist, c = _seg_closest(P[j] - P[l])
         for k in range(1, K):
             tk = min(tg[(j, l)][k], tg[(j, l)][k + 1])
@@ -833,91 +910,52 @@ def split_plane_rounds(sc, psis, P, pairs, tg, deltas, K, M, rounds=10,
                 continue
             W.append((j, l, k, c[k] / max(dist[k], 1e-9),
                       max(deltas[j][l], min(tk, dist[k]))))
-    # Wall entries: one per (pair, segment, free end). Their normals and
-    # clearances are fixed, only the split offsets change between rounds, so
-    # every payload's problem is built once with its offsets as a Parameter
-    # and re-solved each round (no re-canonicalization).
-    ent = [(j, l, e, eta, tp) for (j, l, k, eta, tp) in W
+    ent = [(j, l, e, eta, tp) for j, l, k, eta, tp in W
            for e in (k, k + 1) if 2 <= e <= K - 1]
     Ej = np.array([x[0] for x in ent], int)
     El = np.array([x[1] for x in ent], int)
     Ee = np.array([x[2] for x in ent], int)
     Eeta = np.array([x[3] for x in ent], float).reshape(-1, 3)
     Etp = np.array([x[4] for x in ent], float)
-    rows_j = [np.nonzero(Ej == j)[0] for j in range(M)]   # payload j: +eta side
-    rows_l = [np.nonzero(El == j)[0] for j in range(M)]   # payload j: -eta side
-    import scipy.sparse as spr
-    nz = 9 * K + 6
-    fi0 = 6 * (K + 1)
-    probs = []
-    for j in range(M):
-        A, b = _dyn_sparse(sc, psis, j, K)
-        z = cp.Variable(nz)
-        cons = [A @ z == b]
-        if D is not None:          # keep-in only needed when pairs are pruned
-            cons += [cp.norm(z[3 * k:3 * k + 3] - P[j, k]) <= D for k in range(2, K)]
-        idx = np.concatenate([Ee[rows_j[j]], Ee[rows_l[j]]])
-        rhs = None
-        if len(idx):
-            Et = np.vstack([Eeta[rows_j[j]], -Eeta[rows_l[j]]])
-            G = spr.csr_matrix((Et.ravel(), (np.repeat(np.arange(len(idx)), 3),
-                                             (3 * idx[:, None] + np.arange(3)).ravel())),
-                               shape=(len(idx), nz))
-            rhs = cp.Parameter(len(idx))
-            cons.append(G @ z >= rhs - 1e-6)      # eta_i . r[e_i] >= rhs_i
-        Fz = cp.reshape(z[fi0:], (K, 3), order="C")
-        prob = cp.Problem(cp.Minimize(cp.sum(cp.norm(Fz, 2, axis=1))), cons)
-        r = z[:3 * (K + 1)]
-        probs.append((prob, r, rhs))
-
+    rows_j = [np.nonzero(Ej == j)[0] for j in range(M)]
+    rows_l = [np.nonzero(El == j)[0] for j in range(M)]
+    indices = [np.concatenate([Ee[rows_j[j]], Ee[rows_l[j]]]) for j in range(M)]
+    normals = [np.vstack([Eeta[rows_j[j]], -Eeta[rows_l[j]]]) for j in range(M)]
+    if profile is not None:
+        profile['wall_setup_seconds'] = time.perf_counter() - started
+    model = _ReusableSplitPlaneModel(sc, psis, P, indices, K, D, profile)
     if mass_split:
         mass = np.array([p.m for p in sc.payloads], float)
         lam_j = mass[Ej] / (mass[Ej] + mass[El])
     else:
-        lam_j = np.full(len(Ej), 0.5)
-    lam_l = 1.0 - lam_j
-
-    cur = np.array(P, float)
-    hist = []
+        lam_j = np.full(len(Ej), .5)
+    cur, hist = np.array(P, float), []
     for _ in range(rounds):
-        # split each entry's slack g - T' between the pair (midpoint: 1/2 each)
         a_j = np.sum(Eeta * cur[Ej, Ee], axis=1)
         a_l = np.sum(Eeta * cur[El, Ee], axis=1)
-        slack = (a_j - a_l) - Etp
-        b_j = a_j - lam_j * slack         # eta . r_j >= b_j
-        b_l = -(a_l + lam_l * slack)      # -eta . r_l >= b_l
-        fuel, new = 0.0, []
-        for j, (prob, r, rhs) in enumerate(probs):
-            if rhs is not None:
-                rhs.value = np.concatenate([b_j[rows_j[j]], b_l[rows_l[j]]])
-            prob.solve(solver="CLARABEL")
-            if prob.status not in ("optimal", "optimal_inaccurate"):
+        slack = a_j - a_l - Etp
+        b_j, b_l = a_j - lam_j * slack, -(a_l + (1 - lam_j) * slack)
+        fuel, new = 0., []
+        for j in range(M):
+            cost, positions = model.solve(j, normals[j], np.concatenate([b_j[rows_j[j]], b_l[rows_l[j]]]))
+            if cost is None:
                 return hist if hist else None
-            fuel += float(prob.value)
-            new.append(np.asarray(r.value).reshape(K + 1, 3))
+            fuel += cost
+            new.append(positions)
         cur = np.array(new)
         hist.append((fuel, new))
     return hist
 
 
-def split_plane_replan(sc, psis, P, pairs, tg, deltas, K, M, D=75.0):
-    """Decoupled replacement for the joint QP + ball corridors: every pair
-    wall is split at the pair's midpoint into two one-sided halfspaces, so
-    each payload re-plans ALONE (true fuel, true dynamics) inside its own
-    polytope corridor. For each nearby pair and segment k->k+1: eta = the
-    reference segment's closest-point direction, T' = max(delta, min(target,
-    |c|)); at each end e, o_e = eta.(x_j[e] + x_l[e])/2 and
-        payload j: eta.r_j[e] >= o_e + T'/2,  payload l: eta.r_l[e] <= o_e - T'/2.
-    Both ends satisfy the pair wall, positions are linear over the step, so
-    the pair clears T' >= delta at all times. The reference meets every wall
-    (eta.d >= |c| at both ends), so each solve is feasible. Every payload also
-    stays within D of its reference; pairs left out (closest approach >=
-    target + 2D) therefore cannot violate. Returns (fuel, rs, t_max) or
-    (None, reason, None)."""
-    import cvxpy as cp
-    import route2_multi as r2
-    walls = [[] for _ in range(M)]          # (e, eta, rhs, sign)
-    for (j, l) in pairs:
+def split_plane_replan(sc, psis, P, pairs, tg, deltas, K, M, D=75.0, profile=None):
+    """One independent fixed-wall re-plan, with a shared parameterized model.
+
+    Retains the original midpoint walls, displacement cap, objective and return
+    tuple (fuel, paths, maximum individual optimization-call time).
+    """
+    started = time.perf_counter()
+    walls = [[] for _ in range(M)]
+    for j, l in pairs:
         dist, c = _seg_closest(P[j] - P[l])
         for k in range(1, K):
             tk = min(tg[(j, l)][k], tg[(j, l)][k + 1])
@@ -926,28 +964,26 @@ def split_plane_replan(sc, psis, P, pairs, tg, deltas, K, M, D=75.0):
             eta = c[k] / max(dist[k], 1e-9)
             tp = max(deltas[j][l], min(tk, dist[k]))
             for e in (k, k + 1):
-                o = float(eta @ (P[j, e] + P[l, e])) / 2
-                walls[j].append((e, eta, o + tp / 2, 1.0))
-                walls[l].append((e, -eta, -(o - tp / 2), 1.0))
-    fuel, rs, tmax = 0.0, [], 0.0
+                if 2 <= e <= K - 1:
+                    o = float(eta @ (P[j, e] + P[l, e])) / 2
+                    walls[j].append((e, eta, o + tp / 2))
+                    walls[l].append((e, -eta, -(o - tp / 2)))
+    indices = [np.array([w[0] for w in row], int) for row in walls]
+    if profile is not None:
+        profile['wall_setup_seconds'] = time.perf_counter() - started
+    model = _ReusableSplitPlaneModel(sc, psis, P, indices, K, D, profile)
+    fuel, paths, tmax = 0., [], 0.
     for j in range(M):
-        t0 = time.perf_counter()
-        r = cp.Variable((K + 1, 3))
-        v = cp.Variable((K + 1, 3))
-        F = cp.Variable((K, 3))
-        cons = r2._dyn(sc, psis, r, v, F, j)
-        cons += [cp.norm(r[k] - P[j, k]) <= D for k in range(2, K)]
-        for (e, eta, rhs, _) in walls[j]:
-            if 2 <= e <= K - 1:
-                cons.append(eta @ r[e] >= rhs - 1e-6)
-        prob = cp.Problem(cp.Minimize(cp.sum(cp.norm(F, 2, axis=1))), cons)
-        prob.solve(solver="CLARABEL")
-        tmax = max(tmax, time.perf_counter() - t0)
-        if prob.status not in ("optimal", "optimal_inaccurate"):
-            return None, f"payload {j} {prob.status}", None
-        fuel += float(prob.value)
-        rs.append(np.asarray(r.value))
-    return fuel, rs, tmax
+        started = time.perf_counter()
+        normals = np.array([w[1] for w in walls[j]], float).reshape(-1, 3)
+        lower = np.array([w[2] for w in walls[j]], float)
+        cost, positions = model.solve(j, normals, lower)
+        tmax = max(tmax, time.perf_counter() - started)
+        if cost is None:
+            return None, f'payload {j} {positions}', None
+        fuel += cost
+        paths.append(positions)
+    return fuel, paths, tmax
 
 
 def cont_margin(rs, pairs, deltas):

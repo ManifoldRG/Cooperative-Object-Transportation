@@ -31,6 +31,8 @@ def solve_inner_socp(sys_params, bc, tau, corridor=None, waypoints=None,
     """Exact inner SOCP for a fixed tau, with optional corridor.
 
     corridor: dict(rbar (N+1,3), eps (N+1,), rho float|None).
+      Optional time_offset_s sets the absolute mission time of the first node
+      when solving a remaining-horizon recovery problem (default: zero).
     waypoints: {k: r (3,)}.
     Returns the socp_inner dict plus fuel, slack (N+1,).
     """
@@ -38,6 +40,9 @@ def solve_inner_socp(sys_params, bc, tau, corridor=None, waypoints=None,
     N = sys_params.N
     A = len(sys_params.rs)
     dt = bc.tf / N
+    time_offset_s = float((corridor or {}).get("time_offset_s", 0.0))
+    if not np.isfinite(time_offset_s) or time_offset_s < 0:
+        raise ValueError("time_offset_s must be finite and nonnegative")
     tau = np.asarray(tau, float).reshape(N, 3)
     Rs, _ = attitude_rollout(sys_params, bc, tau)
     rs_body = [np.asarray(r, float) for r in sys_params.rs]
@@ -54,7 +59,7 @@ def solve_inner_socp(sys_params, bc, tau, corridor=None, waypoints=None,
     for k in range(N):
         Uk = U[k * A:(k + 1) * A, :]
         Psi = np.asarray(th_psi_matrix(sys_params.mu, sys_params.a,
-                                       sys_params.e, k * dt))[3:6, :]
+                                       sys_params.e, time_offset_s + k * dt))[3:6, :]
         thrust = cp.sum(Uk, axis=0)
         cons.append(r[k + 1] == r[k] + dt * v[k])
         cd = (v[k + 1] == v[k] + dt * (Psi[:, :3] @ r[k] + Psi[:, 3:] @ v[k]
