@@ -1,4 +1,8 @@
-"""Mass-weighted gated tent with node and optional segment deconfliction.
+"""Mass-weighted gated tents with legacy and current refinement APIs.
+
+deconflict_refined() implements the current fixed-fraction node-only merit,
+averaged node fallback and local midpoint refinement, returning the final grid.
+The description below applies to the legacy fixed-grid deconflict() API.
 
 The node merit is the weighted squared clearance deficit in the pinned-string
 energy metric E(D) = sum_j m_j sum_k |D_j(k+1)-D_j(k)|^2.
@@ -473,3 +477,182 @@ def deconflict(rbar, pairs, tgt, masses=None, variant="gated", tol=0.1,
                 segment_buffer=segment_buffer if SG is not None else None,
                 segment_push_trials=segment_pushes, **cert)
     return (X if status == 'converged' else None), info
+
+
+# Current GT implementation. Numba remains optional for legacy NumPy callers.
+def _refined_kernels():
+    try:
+        from . import gated_tent_numba
+    except ImportError:
+        import gated_tent_numba
+    return gated_tent_numba
+
+def green_matrix(times, pinned):
+    times = np.asarray(times, float)
+    pinned = np.asarray(pinned, int)
+    if times.ndim != 1 or len(times) < 3 or (not np.isfinite(times).all()) or np.any(np.diff(times) <= 0):
+        raise ValueError('Times must be finite and strictly increasing')
+    if pinned[0] != 0 or pinned[-1] != len(times) - 1 or np.any(np.diff(pinned) <= 0):
+        raise ValueError('Pinned nodes must be sorted, unique and include endpoints')
+    G = np.zeros((len(times), len(times)))
+    for a, b in zip(pinned[:-1], pinned[1:]):
+        t = times[a + 1:b]
+        G[a + 1:b, a + 1:b] = (np.minimum.outer(t, t) - times[a]) * (times[b] - np.maximum.outer(t, t)) / (times[b] - times[a])
+    return G
+
+
+def refine_grid(times, X, bad, pinned):
+    new = np.sort(np.r_[times, (times[bad] + times[bad + 1]) / 2])
+    refined = np.array([[np.interp(new, times, row[:, d]) for d in range(3)] for row in X]).transpose(0, 2, 1)
+    return (new, refined, np.searchsorted(new, times[pinned]))
+
+def deconflict_refined(reference, times, delta, masses, *, seed=1, window=10, kappa=0.001, headroom=10.0, tol=0.1, sigma=0.0001, max_halvings=8, max_sweeps=100000, max_refinements=5, max_nodes=2000, budget_s=3600.0, segment_pushes=True, segment_tol=1e-06, pinned=None):
+    """Current node-only gate with averaged fallback and midpoint refinement.
+
+    Returns (positions, final_times, pinned_indices, report). A result is safe
+    only when report['status'] == 'certified'. The legacy deconflict() API
+    above retains its combined merit and fixed-grid behavior.
+    """
+    _kernels = _refined_kernels()
+    if not 0 < kappa < 1 or not 0 < sigma < 1 or (not 0 < tol < headroom):
+        raise ValueError('Invalid gate/tolerance parameters')
+    if isinstance(window, bool) or int(window) != window or window < 1:
+        raise ValueError('Window must be a positive integer')
+    if not 0 < segment_tol <= 1e-06 or budget_s <= 0:
+        raise ValueError('Invalid safety tolerance or budget')
+    t0 = time.perf_counter()
+    times = np.asarray(times, float).copy()
+    X = np.asarray(reference, float).copy()
+    masses = np.asarray(masses, float)
+    delta = np.asarray(delta, float)
+    if X.shape != (len(masses), len(times), 3) or not np.isfinite(X).all() or (not np.isfinite(masses).all()) or np.any(masses <= 0):
+        raise ValueError('Invalid reference/masses')
+    if delta.shape != (len(X), len(X)) or not np.isfinite(delta).all() or np.any(delta < 0) or (not np.allclose(delta, delta.T)):
+        raise ValueError('Invalid clearances')
+    pinned = np.asarray([0, 1, len(times) - 1] if pinned is None else pinned, int)
+    pairs = np.array(np.triu_indices(len(X), 1)).T.copy()
+    rng = np.random.default_rng(seed)
+    if len(X) < 2 or max_refinements < 0 or max_nodes < len(times) or (max_sweeps < 1):
+        raise ValueError('Invalid fleet/grid limits')
+    levels = []
+    updates = 0
+    status = 'unknown'
+    cert = None
+    refinement_seconds = 0.0
+    refinements = 0
+    for level in range(max_refinements + 1):
+        G = green_matrix(times, pinned)
+        pins = X[:, pinned].copy()
+        # Impossible boundary conflicts cannot be corrected by a free-node method.
+        pin_bad = any((np.linalg.norm(X[i, k] - X[j, k]) < delta[i, j] - segment_tol for i, j in pairs for k in pinned))
+        fixed_segment_bad = any((v < -segment_tol and G[k, k] == 0 and (G[k + 1, k + 1] == 0) for k, v in enumerate(_kernels.refined_segment_certificate(X, pairs, delta))))
+        if pin_bad or fixed_segment_bad:
+            status = 'infeasible_pinned_clearance'
+            break
+        phi, worst = _kernels.refined_node_merit(X, pairs, delta, masses, G, headroom)
+        history = [float(phi)]
+        log = []
+        start = time.perf_counter()
+        omega_last = 1.0
+        gamma_last = 1.0
+        detail = dict(level=level, intervals=len(times) - 1, pinned=pinned.tolist(), initial_phi=float(phi), history_reset=True, updates=log, gate_rejections=0, fallback_steps=0)
+        levels.append(detail)
+        while worst >= tol:
+            if time.perf_counter() - t0 >= budget_s:
+                status = 'time_budget'
+                break
+            if updates >= max_sweeps:
+                status = 'iteration_limit'
+                break
+            envelope = max(history[-window:])
+            threshold = (1 - kappa) * envelope
+            order = np.arange(len(pairs))
+            omega = min(1.0, 2 * omega_last)
+            accepted = False
+            for h in range(max_halvings + 1):
+                trial = X.copy()
+                _kernels.refined_sweep(trial, order, pairs, delta, masses, G, headroom, omega, segment_pushes, 0.1)
+                new, nw = _kernels.refined_node_merit(trial, pairs, delta, masses, G, headroom)
+                if np.isfinite(new) and new <= threshold:
+                    accepted = True
+                    kind = 'sweep'
+                    omega_last = omega
+                    break
+                detail['gate_rejections'] += 1
+                if omega <= 2.0 ** (-max_halvings):
+                    break
+                omega = max(2.0 ** (-max_halvings), omega / 2)
+                if time.perf_counter() - t0 >= budget_s:
+                    break
+            if not accepted:
+                D = _kernels.refined_averaged_direction(X, pairs, delta, masses, G, headroom)
+                dE = _kernels.refined_energy(D, masses, times)
+                if not np.isfinite(dE) or dE <= 0:
+                    status = 'zero_or_invalid_fallback'
+                    break
+                for initial_gamma in (min(1.0, 2 * gamma_last), 1.0):
+                    gamma = initial_gamma
+                    for backtrack in range(80):
+                        trial = X + gamma * D
+                        new, nw = _kernels.refined_node_merit(trial, pairs, delta, masses, G, headroom)
+                        if np.isfinite(new) and new <= phi - 2 * sigma * gamma * dE:
+                            accepted = True
+                            kind = 'fallback'
+                            gamma_last = gamma
+                            detail['fallback_steps'] += 1
+                            break
+                        gamma /= 2
+                        if time.perf_counter() - t0 >= budget_s:
+                            break
+                    if accepted or time.perf_counter() - t0 >= budget_s:
+                        break
+                if not accepted:
+                    status = 'time_budget' if time.perf_counter() - t0 >= budget_s else 'numerical_backtracking_failure'
+                    break
+            if not np.isfinite(trial).all() or not np.array_equal(trial[:, pinned], pins):
+                raise RuntimeError('Nonfinite positions or moved boundary nodes')
+            log.append(dict(kind=kind, phi_before=float(phi), phi_after=float(new), reference=float(envelope), threshold=float(threshold), step=float(omega if kind == 'sweep' else gamma)))
+            X = trial
+            phi, worst = (new, nw)
+            history.append(float(phi))
+            updates += 1
+        detail.update(final_phi=float(phi), node_worst=float(worst), correction_seconds=time.perf_counter() - start, accepted_iterations=len(log), merit_history=history)
+        if worst >= tol:
+            break
+        margins = _kernels.refined_segment_certificate(X, pairs, delta)
+        bad = np.flatnonzero(margins < -segment_tol)
+        detail.update(segment_margin=float(margins.min(initial=np.inf)), failing_intervals=bad.tolist())
+        if len(bad) == 0:
+            status = 'certified'
+            cert = margins
+            break
+        if level >= max_refinements:
+            status = 'refinement_limit'
+            break
+        if len(times) + len(bad) > max_nodes:
+            status = 'grid_size_limit'
+            break
+        start = time.perf_counter()
+        times, X, pinned = refine_grid(times, X, bad, pinned)
+        refinement_seconds += time.perf_counter() - start
+        refinements += 1
+        if time.perf_counter() - t0 >= budget_s:
+            status = 'time_budget'
+            break
+    report = dict(status=status, seconds=time.perf_counter() - t0, window=window, kappa=kappa, seed=seed, merit='node_only', fallback='node_only', segment_pushes=segment_pushes, pair_order='fixed_index', levels=levels, refinement_levels=refinements, final_intervals=len(times) - 1, initial_intervals=len(reference[0]) - 1, refinement_seconds=refinement_seconds, safety_scope='exact piecewise-linear segment certificate; not continuous-orbit integration', minimum_clearance_margin=float(cert.min(initial=np.inf)) if cert is not None else None)
+    return (X, times, pinned, report)
+
+def warmup_refined():
+    _kernels = _refined_kernels()
+    t = np.arange(5, dtype=float)
+    x = np.zeros((2, 5, 3))
+    x[1, :, 0] = 2.0
+    d = np.ones((2, 2))
+    m = np.ones(2)
+    p = np.array([[0, 1]])
+    g = green_matrix(t, [0, 1, 4])
+    _kernels.refined_node_merit(x, p, d, m, g, 0.1)
+    _kernels.refined_segment_certificate(x, p, d)
+    _kernels.refined_averaged_direction(x, p, d, m, g, 0.1)
+    _kernels.refined_energy(x, m, t)
+    _kernels.refined_sweep(x, np.array([0]), p, d, m, g, 0.1, 1.0, True, 0.1)
