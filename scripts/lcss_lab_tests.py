@@ -17,6 +17,7 @@ Usage:
   python scripts/lcss_lab_tests.py run --quick         # 2 sizes x 2 seeds, minutes
   python scripts/lcss_lab_tests.py run --tests w10 noseg
   python scripts/lcss_lab_tests.py summarize           # writes summary.txt + CSVs
+  python scripts/lcss_lab_tests.py speeds              # relative speeds of the W=10 outputs
 
 Stop with Ctrl-C and rerun the same command to resume. Results land in
 results/LCSS_lab_tests/ (or --out). Send back summary.txt, all_runs.csv,
@@ -300,9 +301,71 @@ def summarize(out):
     say('wrote', out / 'summary.txt', 'and', out / 'all_runs.csv')
 
 
+# ------------------------------------------------------------------ speeds
+def speeds(out, headroom=10.0, tol=0.1):
+    """Largest relative speed V of each certified GT output (W=10), and the
+    refinement-depth bound it implies: a segment of duration D can fail only if
+    V*D > l_tun/2, so at most ceil(log2(2*V*D0/l_tun)) halvings of a step D0.
+    """
+    import numpy as np
+    files = sorted((out / 'w10').rglob('gt_balls.npz')) or sorted(out.rglob('gt_balls.npz'))
+    rows = []
+    for n, f in enumerate(files, 1):
+        z = np.load(f)
+        X, t, delta = z['corrected_reference'], z['times'], z['deltas']
+        N0 = z['nominal_positions']
+        if z['nominal_times'].shape != t.shape:      # nominal still on the first grid
+            N0 = None
+        rec = json.loads(f.with_suffix('.json').read_text())
+        det = rec.get('details') or {}
+        if not rec.get('safe'):
+            continue
+        dt = np.diff(t); step0 = t[-1] / det.get('initial_intervals', 30)
+        V = Vn = 0.0; pred = 0; ratio = 0.0
+        for i in range(len(X) - 1):
+            r = delta[i, i + 1:] + headroom - tol
+            ltun = 2 * np.sqrt(r * r - delta[i, i + 1:] ** 2)
+            sp = np.linalg.norm(np.diff(X[i][None] - X[i + 1:], axis=1), axis=2) / dt
+            v = sp.max(axis=1)
+            V = max(V, float(v.max()))
+            pred = max(pred, int(np.ceil(np.log2(np.maximum(2 * v * step0 / ltun, 1.0))).max()))
+            ratio = max(ratio, float((sp * dt / (ltun[:, None] / 2)).max()))
+            if N0 is not None:
+                Vn = max(Vn, float((np.linalg.norm(np.diff(N0[i][None] - N0[i + 1:], axis=1), axis=2) / dt).max()))
+        rows.append(dict(layout=rec['layout'], M=rec['M'], seed=rec['seed'],
+                         levels=det.get('refinement_levels'), final_intervals=det.get('final_intervals'),
+                         V=round(V, 4), V_nominal=round(Vn, 4) if N0 is not None else None,
+                         predicted_max_levels=pred, max_len_over_half_ltun=round(ratio, 3)))
+        if n % 20 == 0 or n == len(files):
+            say(f'speeds {n}/{len(files)}')
+    write_csv(out / 'speeds.csv', rows)
+    if not rows:
+        return say('speeds: no certified gt_balls.npz files found under', out)
+    L = [f'RELATIVE SPEEDS of {len(rows)} certified GT outputs (W=10)',
+         '  largest relative speed V: %.2f m/s (median over instances %.2f)' % (
+             max(r['V'] for r in rows), statistics.median(r['V'] for r in rows)),
+         '  largest V of the nominals: %.2f m/s' % max((r['V_nominal'] or 0) for r in rows),
+         '  largest V / V_nominal: %.2f' % max(r['V'] / r['V_nominal'] for r in rows if r['V_nominal']),
+         '  refinement levels: actual max %d, bound from V max %d' % (
+             max(r['levels'] for r in rows), max(r['predicted_max_levels'] for r in rows)),
+         '  instances with actual levels > bound: %d' % sum(1 for r in rows if r['levels'] > r['predicted_max_levels']),
+         '  layout     M    n   V_max  Vnom_max  levels_max  bound_max']
+    for layout in LAYOUTS:
+        for M in COUNTS:
+            G = [r for r in rows if r['layout'] == layout and r['M'] == M]
+            if G:
+                L.append('  %-9s %4d %3d %7.2f %8.2f %10d %10d' % (
+                    layout, M, len(G), max(r['V'] for r in G), max((r['V_nominal'] or 0) for r in G),
+                    max(r['levels'] for r in G), max(r['predicted_max_levels'] for r in G)))
+    text = '\n'.join(L)
+    (out / 'speeds.txt').write_text(text)
+    print(text)
+    say('wrote', out / 'speeds.txt', 'and', out / 'speeds.csv')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('command', choices=['run', 'summarize'])
+    ap.add_argument('command', choices=['run', 'summarize', 'speeds'])
     ap.add_argument('--out', type=Path, default=REPO / 'results' / 'LCSS_lab_tests')
     ap.add_argument('--tests', nargs='+', choices=ORDER, default=ORDER)
     ap.add_argument('--workers', type=int, help='parallel runs (default: half the logical CPUs, at most 10)')
@@ -312,6 +375,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     if args.command == 'summarize':
         return summarize(out)
+    if args.command == 'speeds':
+        return speeds(out)
     cfg = out / 'config.json'
     if cfg.exists():                       # resume with the same seed groups
         workers = json.loads(cfg.read_text())['workers']
