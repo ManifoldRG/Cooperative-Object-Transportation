@@ -11,6 +11,8 @@ Tests, in the order they run (cheapest first):
             refinement depth, fallback use, stage timings, runtime quantiles
   noseg     GT + balls at W=10 without segment pushes (node-only sweep)
   w5 w2 w1  GT + balls at W=5, 2, 1 (window study; w1 is the slow one)
+  scpcold scpwarm  centralized SCP from the nominals and from the certified GT output
+            (M = 20, 40; seeds 1-10), for a paired comparison on the common grid
 
 Usage:
   python scripts/lcss_lab_tests.py run                 # everything, resumable
@@ -37,8 +39,11 @@ VARIANTS = {
     'w5':    (5,  True,  ['gt_balls']),
     'w2':    (2,  True,  ['gt_balls']),
     'w1':    (1,  True,  ['gt_balls']),
+    'scpcold': (10, True, ['gt_planes', 'scp']),   # SCP from the colliding nominals (as in the paper)
+    'scpwarm': (10, True, ['gt_planes', 'scp']),   # SCP from the certified GT + split-planes output
 }
-ORDER = ['hardware', 'stress', 'w10', 'noseg', 'w5', 'w2', 'w1']
+SUBSET = {'scpcold': ([20, 40], list(range(1, 11))), 'scpwarm': ([20, 40], list(range(1, 11)))}
+ORDER = ['hardware', 'stress', 'w10', 'noseg', 'w5', 'w2', 'w1', 'scpcold', 'scpwarm']
 
 
 def say(*a):
@@ -146,6 +151,19 @@ def patched_script(out, name):
     if src.count(a) != 1 or src.count(b) != 1:
         raise SystemExit('rerun_simulations_for_LCSS.py changed; update the patch strings in lcss_lab_tests.py')
     src = src.replace(a, f'masses,weighted,{window},kind,').replace(b, f'no_segment_pushes={not seg}')
+    if name == 'scpwarm':
+        c = '''"            refs=original if original is not None else [dict(ok=True,r=s['r'],v=s['v'],F=s['F']) for s in weighted]",'''
+        d = '''"            z=np.load(folder/'gt_planes.npz')",
+        "            if len(z['times'])!=sc.N+1 or len(z['positions'])!=sc.M:raise RuntimeError('GT output refined or missing: no common grid')",
+        "            refs=[dict(ok=True,r=z['positions'][i],v=z['velocities'][i],F=z['forces'][i]) for i in range(sc.M)]",'''
+        if src.count(c) != 1:
+            raise SystemExit('rerun_simulations_for_LCSS.py changed; update the scpwarm patch in lcss_lab_tests.py')
+        src = src.replace(c, d)
+        # The baseline returns at once when its start is already safe; keep iterating from it instead.
+        e = '''        "        status = 'converged';checkpoint(cert)",\n        '        return finish()','''
+        if src.count(e) != 1:
+            raise SystemExit('rerun_simulations_for_LCSS.py changed; update the scpwarm early-return patch')
+        src = src.replace(e, '''        "        checkpoint(cert)",''')
     path = out / 'variants' / name / 'rerun_simulations_for_LCSS.py'
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists() or path.read_text(encoding='utf-8') != src:
@@ -213,7 +231,7 @@ def write_csv(path, rows):
 
 def collect(out):
     rows, errors = [], []
-    for name in VARIANTS:
+    for name in [v for v in VARIANTS if not v.startswith('scp')]:
         for case in sorted((out / name).glob('g*/cases/*')):
             done = case / 'completed.json'
             if done.exists():
@@ -260,7 +278,7 @@ def summarize(out):
                   max((int(r['fallback_steps']) for r in ok), default='-'),
                   max((int(r['refinement_levels']) for r in ok), default='-'))]
         L += ['  NOT certified: ' + json.dumps(r) for r in st if r['status'] != 'certified'] + ['']
-    for name in VARIANTS:
+    for name in [v for v in VARIANTS if not v.startswith('scp')]:
         for method in sorted({r['method'] for r in rows if r['variant'] == name}):
             R = [r for r in rows if r['variant'] == name and r['method'] == method]
             W, seg, _ = VARIANTS[name]
@@ -293,6 +311,40 @@ def summarize(out):
                         mean('correction_seconds'), mean('corridor_seconds'),
                         sum(1 for r in G if r['refinement_levels']), sum(1 for r in G if r['fallback_steps'])))
             L.append('')
+    scp = {}
+    for name in ['scpcold', 'scpwarm']:
+        for case in sorted((out / name).glob('g*/cases/*')):
+            for f in ['gt_planes.json', 'scp.json']:
+                if (case / f).exists():
+                    r = json.loads((case / f).read_text()); d = r.get('details') or {}
+                    scp[(name, f[:-5], r['layout'], r['M'], r['seed'])] = dict(
+                        fuel=r.get('fuel_N_s'), safe=r.get('safe'), seconds=r.get('seconds'),
+                        levels=d.get('refinement_levels'), status=r.get('status'))
+    rows2 = []
+    for (name, m, layout, M, seed), v in scp.items():
+        if name != 'scpcold' or m != 'scp':
+            continue
+        gt = scp.get(('scpcold', 'gt_planes', layout, M, seed)); warm = scp.get(('scpwarm', 'scp', layout, M, seed))
+        if gt and warm and v['safe'] and gt['safe'] and warm['safe'] and gt['levels'] == 0:
+            rows2.append(dict(layout=layout, M=M, seed=seed, gt_fuel=gt['fuel'], scp_cold_fuel=v['fuel'],
+                              scp_warm_fuel=warm['fuel'], gt_over_cold=gt['fuel'] / v['fuel'],
+                              warm_over_cold=warm['fuel'] / v['fuel'], gt_over_warm=gt['fuel'] / warm['fuel'],
+                              gt_s=gt['seconds'], scp_cold_s=v['seconds'], scp_warm_s=warm['seconds']))
+    if scp:
+        write_csv(out / 'scp_warm.csv', rows2)
+        L += [f'SCP FROM THE GT OUTPUT: {len(rows2)} paired instances on the common T=30 grid '
+              f'(of {sum(1 for k in scp if k[0] == "scpcold" and k[1] == "scp")} cold SCP runs)',
+              '  layout     M   n  GT/cold  warm/cold  GT/warm   (mean; min-max of warm/cold)   t_cold  t_warm']
+        for layout in LAYOUTS:
+            for M in COUNTS:
+                G = [r for r in rows2 if r['layout'] == layout and r['M'] == M]
+                if G:
+                    mean = lambda k: statistics.mean(r[k] for r in G)
+                    L.append('  %-9s %3d %3d %8.4f %10.4f %8.4f   %.4f-%.4f   %7.1f %7.1f' % (
+                        layout, M, len(G), mean('gt_over_cold'), mean('warm_over_cold'), mean('gt_over_warm'),
+                        min(r['warm_over_cold'] for r in G), max(r['warm_over_cold'] for r in G),
+                        mean('scp_cold_s'), mean('scp_warm_s')))
+        L.append('')
     if errors:
         L += [f'WORKER ERRORS: {len(errors)} (see errors.csv)', '']
     text = '\n'.join(L)
@@ -394,7 +446,10 @@ def main():
         elif test == 'stress':
             stress(out, args.quick)
         else:
-            run_variant(out, test, workers, counts, seeds)
+            c, sd = SUBSET.get(test, (counts, seeds))
+            if args.quick:
+                c, sd = [20], [1]
+            run_variant(out, test, workers, c, sd)
         say(f'--- {test} done, {(time.monotonic() - t0) / 60:.0f} min since start')
     summarize(out)
 
