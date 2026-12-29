@@ -25,11 +25,14 @@ from .gd_corridor import solve_centralized_gd, solve_decentralized_gd
 def room(sc, refs, eps, j):
     """Largest eps_j,k allowed by every neighbor (per step), >= 0."""
     cap = np.full(sc.N + 1, np.inf)
+    # A half-interval velocity margin for both neighboring intervals.
+    steps = np.diff(sc.grid())
+    node_steps = np.maximum(np.r_[steps[0], steps], np.r_[steps, steps[-1]])
     for l in range(sc.M):
         if l == j:
             continue
         d = np.linalg.norm(refs[j]["r"] - refs[l]["r"], axis=1)
-        vm = 0.5 * sc.dt * np.linalg.norm(refs[j]["v"] - refs[l]["v"], axis=1)
+        vm = 0.5 * node_steps * np.linalg.norm(refs[j]["v"] - refs[l]["v"], axis=1)
         cap = np.minimum(cap, d - sc.delta - eps[l] - vm)
     cap = np.maximum(cap, 0.0)
     cap[0] = cap[-1] = 0.0
@@ -65,9 +68,11 @@ def _feasible_without_corridor(sc, j, occupied, refs, tau_refs, eps, rho, method
 def run_oracle(sc, refs, waypoints, occupied, tau_refs, eps, rho=1e3,
                method="cgd", budget_s=60.0, seed=0, max_restarts=None,
                slack_tol=1e-3, expand_margin=1.0, max_expand=3, max_outer=3,
-               psis=None, verbose=False, objective="fuel"):
+               psis=None, verbose=False, objective="fuel", allow_reference_repair=True):
     """Returns dict(status, payloads=[...], refs, waypoints, eps, log)."""
     say = print if verbose else (lambda *a, **k: None)
+    nonuniform = not np.allclose(np.diff(sc.grid()), sc.dt, rtol=1e-12, atol=1e-9)
+    allow_reference_repair = allow_reference_repair and not nonuniform
     eps = [np.asarray(e, float).copy() for e in eps]
     results = [None] * sc.M
     todo = set(range(sc.M))
@@ -114,6 +119,10 @@ def run_oracle(sc, refs, waypoints, occupied, tau_refs, eps, rho=1e3,
                 need_room[j] = eps[j] + results[j]["slack"] + expand_margin
         if not need_room:
             break
+        if not allow_reference_repair:
+            return dict(status="failed", payloads=results, refs=refs,
+                        waypoints=waypoints, eps=eps, log=log,
+                        reason="Certified corridor solve needs repair; uniform waypoint repair is disabled on this grid")
         if outer == max_outer:
             status = "slack"
             break

@@ -120,8 +120,14 @@ class PayloadAllocator:
                 warnings.simplefilter("ignore")
                 try:
                     self.prob.solve(solver=solver)
-                except cp.error.SolverError:
-                    continue
+                except Exception as exc:
+                    # MOSEK can be installed without a license; its native
+                    # Error does not inherit cvxpy's SolverError. Continue to
+                    # the existing open-source fallback in that case.
+                    if isinstance(exc, cp.error.SolverError) or (
+                            solver == "MOSEK" and type(exc).__module__.split(".")[0] == "mosek"):
+                        continue
+                    raise
             if self.prob.status in ("optimal", "optimal_inaccurate") and self.res.value is not None:
                 break
         else:

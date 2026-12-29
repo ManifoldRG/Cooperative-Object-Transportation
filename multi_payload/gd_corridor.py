@@ -21,8 +21,7 @@ import time
 import numpy as np
 
 from spacecraft_libraries.data_structures import BoundaryConditions, SystemParams
-from spacecraft_libraries.solvers.mppi_core import make_nominal_tau
-from spacecraft_libraries.solvers.parametric_oracle import ScenarioOracle
+from spacecraft_libraries.solvers.parametric_oracle import ScenarioOracle, make_nominal_tau
 
 from .socp_corridor import envelope_grad_socp, solve_inner_socp
 
@@ -76,7 +75,7 @@ def solve_centralized_gd(
         tau, _ = oracle.project(nominal)
         history['n_proj'] += 1
         if tau is None:
-            tau = nominal
+            return nominal, float('inf'), None, 0
         sol = inner(tau)
         if not sol.get('ok'):
             return tau, float('inf'), None, 0
@@ -145,6 +144,8 @@ def _package(method, tau, J, sol, runtime, history, n_starts):
         'v': sol['v'],
         'cost': float(J),
         'fuel': sol['fuel'],
+        'impulse': sol['impulse'],
+        'times': sol['times'],
         'objective_cost': sol['cost'],
         'slack': sol['slack'],
         'runtime': runtime,

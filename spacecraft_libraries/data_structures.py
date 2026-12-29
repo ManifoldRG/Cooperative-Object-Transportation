@@ -61,12 +61,25 @@ class ControlHistory:
     tau : np.ndarray #for inputs from GA
     U: Optional[list[np.ndarray]]
     force: Optional[np.ndarray]
-    dt: Optional[float]
+    dt: Optional[float | np.ndarray]
 
 @dataclass
 class BoundaryConditions:
     x0: StateVectorLie
     xf:StateVectorLie
     tf:float
+    time_nodes: Optional[np.ndarray] = None
 
-
+    def grid(self, intervals):
+        """Absolute orbital times; tf is elapsed duration, not the final epoch."""
+        if isinstance(intervals, (bool, np.bool_)) or not isinstance(intervals, (int, np.integer)) or intervals < 1:
+            raise ValueError("intervals must be a positive integer")
+        if not np.isfinite(self.tf) or self.tf <= 0:
+            raise ValueError("tf must be finite and positive")
+        nodes = (np.linspace(0.0, self.tf, intervals + 1) if self.time_nodes is None
+                 else np.asarray(self.time_nodes, dtype=float))
+        if (nodes.shape != (intervals + 1,) or not np.all(np.isfinite(nodes))
+                or np.any(np.diff(nodes) <= 0)
+                or not np.isclose(nodes[-1] - nodes[0], self.tf, atol=1e-9, rtol=1e-12)):
+            raise ValueError("Expected increasing absolute time nodes spanning tf")
+        return nodes.copy()

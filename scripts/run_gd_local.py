@@ -98,12 +98,13 @@ def main():
             # terminal violation: r/v from inner solution; attitude by DIRECT
             # numerical rollout of the final tau (no NLP — a re-projection can
             # fail on fragile scenarios and report spurious violations).
-            dt = bc.tf / sys_params.N
+            steps = np.diff(bc.grid(sys_params.N))
             I_mat = np.asarray(sys_params.I)
             I_inv = np.linalg.inv(I_mat)
             ome_N = np.asarray(bc.x0.omega, dtype=float).copy()
             R_N = new_opts.so3_exp(new_opts.state_attitude_to_phi(bc.x0))
             for k in range(sys_params.N):
+                dt = steps[k]
                 R_N = R_N @ new_opts.so3_exp(dt * ome_N)
                 ome_N = ome_N + dt * (I_inv @ (res["tau"][k] - np.cross(ome_N, I_mat @ ome_N)))
             phi_N = new_opts.so3_log(R_N)

@@ -54,6 +54,17 @@ def _silent_call(solver, **kwargs):
     return sol
 
 
+def _angular_rate_bounds(steps):
+    """Retain uniform-grid bounds; use local chart steps after refinement.
+
+    Adaptive grids bound each propagated rate by its outgoing interval. Their
+    terminal rate has no outgoing rotation step and needs no chart bound.
+    """
+    if np.allclose(steps, steps[0], rtol=1e-12, atol=1e-12):
+        return np.full(len(steps) + 1, 2 * (np.pi - 1e-3) / np.mean(steps))
+    return np.r_[2 * (np.pi - 1e-3) / steps, np.inf]
+
+
 def build_inner_parametric(sys_params: SystemParams, bc: BoundaryConditions, epsilon: float,
                            max_iter: int = 1000, max_cpu_time=None):
     """Inner thrust-allocation NLP with tau as parameter, attitude LIFTED.
@@ -74,7 +85,8 @@ def build_inner_parametric(sys_params: SystemParams, bc: BoundaryConditions, eps
     """
     num_steps = sys_params.N
     num_agents = len(sys_params.rs)
-    dt = bc.tf / num_steps
+    nodes = bc.grid(num_steps)
+    steps = np.diff(nodes)
 
     tau_p = ca.SX.sym('tau_p', num_steps * 3)
     U = ca.SX.sym('U', num_agents * num_steps * 3)
@@ -102,7 +114,8 @@ def build_inner_parametric(sys_params: SystemParams, bc: BoundaryConditions, eps
     FUEL_SMOOTH = 1e-4
     FUEL_L2_REG = 1e-3
     T_slack = ca.SX.sym('t_fuel', num_agents * num_steps)
-    cost = ca.sum1(T_slack) + FUEL_L2_REG * ca.sumsqr(U)
+    weights = np.tile(steps / (bc.tf / num_steps), num_agents)
+    cost = ca.dot(weights, T_slack) + FUEL_L2_REG * ca.dot(np.repeat(weights, 3), U**2)
 
     def get_t(i, k):
         return T_slack[i * num_steps + k]
@@ -171,7 +184,8 @@ def build_inner_parametric(sys_params: SystemParams, bc: BoundaryConditions, eps
 
         R_k = so3_exp_casadi(get_phi(k))
 
-        Psi_k = th_psi_matrix(sys_params.mu, sys_params.a, sys_params.e, k * dt)
+        dt = steps[k]
+        Psi_k = th_psi_matrix(sys_params.mu, sys_params.a, sys_params.e, nodes[k])
         Psi_vel = ca.DM(Psi_k[3:6, :])
         r_k = get_r(k)
         v_k = get_v(k)
@@ -204,19 +218,19 @@ def build_inner_parametric(sys_params: SystemParams, bc: BoundaryConditions, eps
     # principal-chart confinement, same as the projector / centralized_nlp_th;
     # fuel slacks t >= 0 at the tail
     phi_bound = np.pi - 1e-3
-    omega_bound = 2 * (np.pi - 1e-3) / dt
+    omega_bounds = _angular_rate_bounds(steps)
     n_free = num_agents * num_steps * 3 + 2 * (num_steps + 1) * 3
     n_t = num_agents * num_steps
     lbx = np.concatenate([
         -np.inf * np.ones(n_free),
         np.tile([-phi_bound] * 3, num_steps + 1),
-        np.tile([-omega_bound] * 3, num_steps + 1),
+        -np.repeat(omega_bounds, 3),
         np.zeros(n_t),
     ])
     ubx = np.concatenate([
         np.inf * np.ones(n_free),
         np.tile([phi_bound] * 3, num_steps + 1),
-        np.tile([omega_bound] * 3, num_steps + 1),
+        np.repeat(omega_bounds, 3),
         np.inf * np.ones(n_t),
     ])
 
@@ -280,7 +294,8 @@ def build_projector_parametric(sys_params: SystemParams, bc: BoundaryConditions,
     path space and creates genuinely distinct routing basins (go left vs
     right around the forbidden cone)."""
     num_steps = sys_params.N
-    dt = bc.tf / num_steps
+    nodes = bc.grid(num_steps)
+    steps = np.diff(nodes)
 
     phi0 = state_attitude_to_phi(bc.x0)
     phif = state_attitude_to_phi(bc.xf)
@@ -289,7 +304,7 @@ def build_projector_parametric(sys_params: SystemParams, bc: BoundaryConditions,
 
     I_casadi = ca.DM(np.asarray(sys_params.I))
     I_inv_casadi = ca.inv(I_casadi)
-    dt_casadi = ca.DM(dt)
+
 
     tau_hist_p = ca.SX.sym('tau_hist_p', num_steps * 3)
     tau = [ca.SX.sym(f'tau_{k}', 3) for k in range(num_steps)]
@@ -304,6 +319,7 @@ def build_projector_parametric(sys_params: SystemParams, bc: BoundaryConditions,
     ubg = [0] * 6
 
     for k in range(num_steps):
+        dt_casadi = float(steps[k])
         phi_k = state[k][0:3]
         ome_k = state[k][3:6]
         ome_dot = I_inv_casadi @ (tau[k] - ca.cross(ome_k, I_casadi @ ome_k))
@@ -331,11 +347,11 @@ def build_projector_parametric(sys_params: SystemParams, bc: BoundaryConditions,
     g = ca.vertcat(*constraints)
 
     phi_bound = np.pi - 1e-3
-    omega_bound = 2 * (np.pi - 1e-3) / dt
-    one_lb = np.array([-phi_bound] * 3 + [-omega_bound] * 3)
-    one_ub = np.array([phi_bound] * 3 + [omega_bound] * 3)
-    lbx = np.concatenate([-np.inf * np.ones(num_steps * 3), np.tile(one_lb, num_steps + 1)])
-    ubx = np.concatenate([np.inf * np.ones(num_steps * 3), np.tile(one_ub, num_steps + 1)])
+    omega_bounds = _angular_rate_bounds(steps)
+    state_ub = np.column_stack((np.full((num_steps + 1, 3), phi_bound),
+                                np.repeat(omega_bounds[:, None], 3, axis=1)))
+    lbx = np.concatenate([-np.inf * np.ones(num_steps * 3), -state_ub.ravel()])
+    ubx = np.concatenate([np.inf * np.ones(num_steps * 3), state_ub.ravel()])
 
     nlp = {'x': opt_vars, 'p': tau_hist_p, 'f': cost, 'g': g}
     opts = {"print_time": False, 'ipopt': {'print_level': 0, 'sb': 'yes'}}
@@ -346,6 +362,31 @@ def build_projector_parametric(sys_params: SystemParams, bc: BoundaryConditions,
     x0 = np.concatenate([np.zeros(num_steps * 3),
                          np.linspace(a0, af, num_steps + 1).flatten()])
     return solver, np.array(lbg, dtype=float), np.array(ubg, dtype=float), lbx, ubx, x0
+
+
+def make_nominal_tau(
+    sys_params: SystemParams,
+    bc: BoundaryConditions,
+    epsilon: float,
+    rng: np.random.Generator,
+    tau_init_scale: float = 1e-1,
+) -> np.ndarray:
+    """Find a minimum-effort attitude trajectory on the requested time grid.
+
+    Projecting zero torque minimizes sum_k ||tau_k||^2 subject to the
+    attitude shooting constraints. A local random guess supplies the start;
+    this initializer does not change NumPy's global random state.
+    """
+    N = sys_params.N
+    solver, lbg, ubg, lbx, ubx, x0 = build_projector_parametric(
+        sys_params, bc, epsilon)
+    x0[:N * 3] = rng.uniform(-tau_init_scale, tau_init_scale, N * 3)
+    sol = solver(x0=x0, p=np.zeros(N * 3), lbx=lbx, ubx=ubx,
+                 lbg=lbg, ubg=ubg)
+    status = solver.stats().get("return_status", "unknown")
+    if status not in {"Solve_Succeeded", "Solved_To_Acceptable_Level"}:
+        raise RuntimeError(f"GD attitude initialization failed: {status}")
+    return np.asarray(sol["x"], dtype=float).ravel()[:N * 3].reshape(N, 3)
 
 
 class ScenarioOracle:
@@ -416,7 +457,7 @@ class ScenarioOracle:
         IPOPT then only has to solve the convex (U, r, v) part."""
         sp = self.sys_params
         N = self.N
-        dt = self.bc.tf / N
+        steps = np.diff(self.bc.grid(N))
         I = np.asarray(sp.I, dtype=float)
         I_inv = np.linalg.inv(I)
         phis = np.empty((N + 1, 3))
@@ -426,6 +467,7 @@ class ScenarioOracle:
         R = so3_exp(phis[0])
         for k in range(N):
             tau_k = tau_flat[k * 3:k * 3 + 3]
+            dt = steps[k]
             R = R @ so3_exp(dt * omes[k])
             phis[k + 1] = so3_log(R)
             omes[k + 1] = omes[k] + dt * (I_inv @ (tau_k - np.cross(omes[k], I @ omes[k])))

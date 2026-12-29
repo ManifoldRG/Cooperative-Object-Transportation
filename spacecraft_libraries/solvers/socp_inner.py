@@ -58,12 +58,14 @@ def _right_jacobian(phi):
 def attitude_rollout(sys_params, bc, tau):
     """Numeric rollout: returns Rs (N+1 rotation matrices), omes ((N+1,3))."""
     N = sys_params.N
-    dt = bc.tf / N
+    nodes = bc.grid(N)
+    steps = np.diff(nodes)
     I = np.asarray(sys_params.I, float)
     I_inv = np.linalg.inv(I)
     Rs = [so3_exp(state_attitude_to_phi(bc.x0))]
     omes = [np.asarray(bc.x0.omega, float).copy()]
     for k in range(N):
+        dt = steps[k]
         Rs.append(Rs[k] @ so3_exp(dt * omes[k]))
         omes.append(omes[k] + dt * (I_inv @ (tau[k] - np.cross(omes[k], I @ omes[k]))))
     return Rs, np.asarray(omes)
@@ -78,12 +80,14 @@ def solve_inner_socp(sys_params, bc, tau, solver="CLARABEL", **solver_kwargs):
     t0 = time.perf_counter()
     N = sys_params.N
     A = len(sys_params.rs)
-    dt = bc.tf / N
+    nodes = bc.grid(N)
+    steps = np.diff(nodes)
     tau = np.asarray(tau, float).reshape(N, 3)
     Rs, _ = attitude_rollout(sys_params, bc, tau)
     rs_body = [np.asarray(r, float) for r in sys_params.rs]
     cosnu = float(np.cos(sys_params.nu))
 
+    weights = np.repeat(steps / (bc.tf / N), A)
     U = cp.Variable((A * N, 3))
     r = cp.Variable((N + 1, 3))
     v = cp.Variable((N + 1, 3))
@@ -93,9 +97,10 @@ def solve_inner_socp(sys_params, bc, tau, solver="CLARABEL", **solver_kwargs):
     dyn_cons = []
     torque_cons = []
     for k in range(N):
+        dt = steps[k]
         Uk = U[k * A:(k + 1) * A, :]
         Psi = np.asarray(th_psi_matrix(sys_params.mu, sys_params.a,
-                                       sys_params.e, k * dt))[3:6, :]
+                                       sys_params.e, nodes[k]))[3:6, :]
         thrust = cp.sum(Uk, axis=0)
         cons.append(r[k + 1] == r[k] + dt * v[k])
         cd = (v[k + 1] == v[k] + dt * (Psi[:, :3] @ r[k] + Psi[:, 3:] @ v[k]
@@ -115,7 +120,7 @@ def solve_inner_socp(sys_params, bc, tau, solver="CLARABEL", **solver_kwargs):
             rho_hat = rs_body[i] / np.linalg.norm(rs_body[i])
             cons.append(cosnu * cp.norm(Uk[i], 2) <= -(rho_hat @ Uk[i]))
 
-    prob = cp.Problem(cp.Minimize(cp.sum(t) + FUEL_L2_REG * cp.sum_squares(U)),
+    prob = cp.Problem(cp.Minimize((weights @ t) + FUEL_L2_REG * (weights @ cp.sum(cp.square(U), axis=1))),
                       cons)
     try:
         prob.solve(solver=solver, verbose=False, **solver_kwargs)
@@ -127,7 +132,7 @@ def solve_inner_socp(sys_params, bc, tau, solver="CLARABEL", **solver_kwargs):
     U_v = np.transpose(U.value.reshape(N, A, 3), (1, 0, 2))
     thrust_v = U_v.sum(axis=0)
     return dict(
-        ok=True, J=float(prob.value),
+        ok=True, times=nodes, J=float(prob.value), impulse=float(np.linalg.norm(U_v, axis=2).sum(axis=0) @ steps),
         U=U_v, r=np.asarray(r.value), v=np.asarray(v.value),
         lam_torque=np.asarray([c.dual_value for c in torque_cons]),
         lam_dyn=np.asarray([c.dual_value for c in dyn_cons]),
@@ -139,7 +144,8 @@ def envelope_grad_socp(sys_params, bc, tau, sol):
     """dJ/dtau of the exact inner optimal value, from the SOCP duals plus a
     NumPy adjoint over the attitude recursion. Returns (N,3)."""
     N = sys_params.N
-    dt = bc.tf / N
+    nodes = bc.grid(N)
+    steps = np.diff(nodes)
     I = np.asarray(sys_params.I, float)
     I_inv = np.linalg.inv(I)
     tau = np.asarray(tau, float).reshape(N, 3)
@@ -152,9 +158,9 @@ def envelope_grad_socp(sys_params, bc, tau, sol):
     grad = -lam_tq.copy()
 
     # channel 2: G_k = dL/dR_k = -dt/m * lam_dyn_k thrust_k^T  (k = 0..N-1)
-    G = [-(dt / sys_params.m) * np.outer(lam_dyn[k], thrust[k])
+    G = [-(steps[k] / sys_params.m) * np.outer(lam_dyn[k], thrust[k])
          for k in range(N)]
-    E = [so3_exp(dt * omes[k]) for k in range(N)]
+    E = [so3_exp(steps[k] * omes[k]) for k in range(N)]
 
     # pass 1 - rotation cotangents (R_{k+1} = R_k E_k; R_0 constant):
     #   Rbar_{N-1} = G_{N-1};  Rbar_k = G_k + Rbar_{k+1} E_k^T
@@ -174,6 +180,7 @@ def envelope_grad_socp(sys_params, bc, tau, sol):
     # tau channel: grad_k += (dt I^-1)^T obar_{k+1}
     obar_next = np.zeros(3)   # obar_{N}
     for k in range(N - 1, -1, -1):
+        dt = steps[k]
         if k <= N - 1:
             grad[k] += (dt * I_inv).T @ obar_next if k < N else 0.0
         A = E[k].T @ Ebar[k]
@@ -189,7 +196,8 @@ def socp_finalize(sys_params, bc, tau, solver="CLARABEL"):
     returns (traj, ctrl, q, cost) built from the EXACT SOCP solution.
     Raises RuntimeError if the SOCP does not certify optimality."""
     N = sys_params.N
-    dt = bc.tf / N
+    nodes = bc.grid(N)
+    steps = np.diff(nodes)
     tau = np.asarray(tau, float).reshape(N, 3)
     sol = solve_inner_socp(sys_params, bc, tau, solver=solver)
     if not sol.get("ok"):
@@ -198,9 +206,9 @@ def socp_finalize(sys_params, bc, tau, solver="CLARABEL"):
     states = [StateVectorLie(r=sol["r"][k], v=sol["v"][k],
                              phi=so3_log(Rs[k]), omega=omes[k])
               for k in range(N + 1)]
-    traj = Trajectory(states=states, times=np.linspace(0.0, bc.tf, N + 1))
+    traj = Trajectory(states=states, times=nodes)
     U = sol["U"]
-    ctrl = ControlHistory(tau=tau, U=U, force=np.sum(U, axis=0), dt=dt)
+    ctrl = ControlHistory(tau=tau, U=U, force=np.sum(U, axis=0), dt=steps if bc.time_nodes is not None else bc.tf / N)
     rs_body = [np.asarray(r, float) for r in sys_params.rs]
     q = np.array([[Rs[k] @ rs_body[i] for k in range(N)]
                   for i in range(len(rs_body))])

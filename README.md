@@ -70,6 +70,41 @@ python scripts/run_gd_local.py --scenarios results/quick/scenarios.json --output
 Each scenario writes one CSV row with the fuel cost (`cost`), the terminal violation
 and the runtime. Drop `--decentralized` to run C-GD.
 
+The current open-loop GD and SOCP paths accept `BoundaryConditions.time_nodes`:
+provide `N+1` finite, strictly increasing absolute orbital times whose elapsed
+span equals `tf`. Omitting the nodes keeps the uniform grid. Translation and
+attitude integration use each interval's duration. `cost` retains the existing
+normalization with weights `dt_k / (tf/N)`; `impulse` reports physical thrust
+impulse in N s and should be used when comparing different grids or durations.
+Results expose `times`; finalized controls use a vector of interval durations
+in `ControlHistory.dt` when explicit nodes are supplied.
+
+Collision route solvers in `multi_payload/socp_corridor.py` use the same grid. Supply moving obstacle samples at
+those state times, or start/end centers for linear interpolation in time.
+For ball corridors, keep `time_offset_s=0` when nodes already contain the
+absolute departure time. Legacy solvers and fault recovery are outside this
+grid update.
+
+The full evaluator (`multi_payload/benchmark/driver.py --oracles tent_gated`)
+keeps initial reference planning and allocation uniform, then runs the current
+refined gated-tent algorithm. Its returned grid is shared by attitude seeds,
+per-payload bi-level solves and independent verification. Certified segment
+corridors are hard constraints; unsuccessful solves are reported without
+falling back to uniform waypoint repair. Safety checks compute exact closest
+approach between piecewise-linear segments, not continuous-orbit ODE safety.
+
+Result rows preserve `initial_N`, final `N`, and `time_nodes`. Rank results by
+`score`: physical impulse in N s for fuel, or the force-squared time integral in
+N^2 s for energy. `J_final` retains normalized objective units for diagnostics.
+After the grid changes, original-grid bounds are kept as `initial_lower_bound`
+and `initial_J_hat`; final `lower_bound`, `J_hat`, `certificate_ok` and
+`gap_ratio` are unset because no matching refined-grid certificate was solved.
+
+Follow-up work includes parallel stress/scalability tests, grid-convergence
+studies, and legacy shared-oracle compatibility checks. Fault recovery remains
+outside this change. Use a fresh benchmark `--out` directory for this evaluator:
+the driver resumes saved task results, including any older fixed-grid runs.
+
 Run the tests (about one minute):
 
 ```bash

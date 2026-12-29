@@ -46,6 +46,7 @@ class OracleResult:
     payloads: list = field(default_factory=list)   # dicts with control, tau
     runtime: float = 0.0
     info: dict = field(default_factory=dict)
+    times: np.ndarray | None = None   # shared final grid for all payload controls
 
 
 REGISTRY = {}
@@ -110,10 +111,11 @@ class WaypointRepairOracle:
         if "reason" in orc:
             info["reason"] = orc["reason"]
         payloads = [None] * sc.M
-        if orc["status"] != "infeasible":
-            payloads = [dict(control=r["control"], tau=r["tau"], slack=r["slack"])
+        if orc["status"] in ("ok", "slack"):
+            payloads = [dict(control=r["control"], tau=r["tau"], slack=r["slack"],
+                             times=r["times"])
                         for r in orc["payloads"]]
-        return OracleResult(orc["status"], payloads, time.perf_counter() - t0, info)
+        return OracleResult(orc["status"], payloads, time.perf_counter() - t0, info, sc.grid())
 
 
 register("waypoint", WaypointRepairOracle)
@@ -166,45 +168,73 @@ class _DeconflictOracle:
         self.step5, self.rho, self.max_restarts = step5, rho, max_restarts
         self.oracle_kwargs = oracle_kwargs or {}
         self.verbose = verbose
+        self.certified_corridors = False
 
     def solve(self, prob: OracleProblem) -> OracleResult:
         t0 = time.perf_counter()
-        sc = prob.sc
+        # The initial reference SOCP always stays uniform. Refinement belongs
+        # to gated tent, and never mutates the shared allocation scenario.
+        source = prob.sc
+        nodes = source.grid()
+        sc = source.with_grid(np.linspace(nodes[0], nodes[-1], source.N + 1))
         psis = psi_list(sc)
         refs = solve_all(sc, psis=psis, objective=prob.objective)
+        if not all(r.get("ok") for r in refs):
+            return OracleResult("failed", runtime=time.perf_counter() - t0,
+                                info=dict(reason="Initial uniform reference SOCP failed"), times=sc.grid())
         rbar = [np.asarray(r["r"], float) for r in refs]
-        x, info = self._deconflict(sc, psis, rbar)
+        x, info = self._deconflict(sc, psis, rbar, seed=prob.seed)
         info["t_deconflict"] = time.perf_counter() - t0
         if x is None:
-            return OracleResult("failed", runtime=time.perf_counter() - t0, info=info)
+            return OracleResult("failed", runtime=time.perf_counter() - t0, info=info,
+                                times=np.asarray(info.get("time_nodes", sc.grid()), float))
+        times = np.asarray(info.get("time_nodes", sc.grid()), float)
+        final_sc = sc.with_grid(times)
+        if not np.allclose(times[[0, -1]], sc.grid()[[0, -1]], rtol=0, atol=1e-9):
+            raise ValueError("Gated tent must preserve the mission start and finish times")
+        x = np.asarray(x, float)
+        if x.shape != (sc.M, len(times), 3) or not np.isfinite(x).all():
+            raise ValueError("Deconflicted references must match the returned final grid")
+        grid_changed = not np.array_equal(times, sc.grid())
+        info.update(initial_intervals=sc.N, final_intervals=final_sc.N,
+                    grid_changed=grid_changed)
         eps = _segment_radii(x, sc.delta)
-        worst = min(float(e[1:-1].min()) for e in eps)
+        worst = min(float(e[1:-1].min(initial=np.inf)) for e in eps)
         info["min_corridor_radius"] = worst
         if worst < -1e-6:
             return OracleResult("failed", runtime=time.perf_counter() - t0,
                                 info=dict(info, reason=f"deconflicted segment below delta "
-                                                       f"({2 * worst:.2f} m)"))
+                                                       f"({2 * worst:.2f} m)"), times=times)
         eps = [np.maximum(e, 0.0) for e in eps]
         new_refs = []
         for j, r in enumerate(refs):
-            v = np.vstack([np.diff(x[j], axis=0) / sc.dt, r["v"][-1:]])
-            new_refs.append(dict(r, r=np.asarray(x[j], float), v=v))
-        tau_refs = prob.tau_refs or [attitude_reference(sc, j, seed=prob.seed)["tau"]
-                                     for j in range(sc.M)]
-        orc = run_oracle(sc, new_refs, [dict() for _ in range(sc.M)], prob.occupied,
-                         tau_refs, eps, rho=self.rho, method=self.step5,
-                         budget_s=prob.budget_s, seed=prob.seed,
-                         max_restarts=self.max_restarts, psis=psis, verbose=self.verbose,
-                         objective=prob.objective, **self.oracle_kwargs)
+            v = np.vstack([np.diff(x[j], axis=0) / np.diff(times)[:, None], r["v"][-1:]])
+            # Corrected centers are geometric guides, not force-feasible references.
+            new_refs.append(dict(r=np.asarray(x[j], float), v=v, times=times))
+        tau_refs = prob.tau_refs if np.array_equal(times, source.grid()) else None
+        if tau_refs is None:
+            tau_refs = [attitude_reference(final_sc, j, seed=prob.seed)["tau"]
+                        for j in range(sc.M)]
+        if len(tau_refs) != sc.M or any(np.asarray(t).shape != (final_sc.N, 3) or not np.isfinite(t).all() for t in tau_refs):
+            raise ValueError("Attitude seeds must match the final grid")
+        kwargs = dict(self.oracle_kwargs)
+        if self.certified_corridors:
+            kwargs.update(allow_reference_repair=False)
+        orc = run_oracle(final_sc, new_refs, [dict() for _ in range(sc.M)], prob.occupied,
+                         tau_refs, eps, rho=None if self.certified_corridors else self.rho,
+                         method=self.step5, budget_s=prob.budget_s, seed=prob.seed,
+                         max_restarts=self.max_restarts, psis=psi_list(final_sc), verbose=self.verbose,
+                         objective=prob.objective, **kwargs)
         info.update(max_corridor_radius=float(max(np.max(e) for e in orc["eps"])),
                     refs=orc["refs"])
         if "reason" in orc:
             info["reason"] = orc["reason"]
         payloads = [None] * sc.M
-        if orc["status"] != "infeasible":
-            payloads = [dict(control=r["control"], tau=r["tau"], slack=r["slack"])
+        if orc["status"] in ("ok", "slack"):
+            payloads = [dict(control=r["control"], tau=r["tau"], slack=r["slack"],
+                             times=r["times"])
                         for r in orc["payloads"]]
-        return OracleResult(orc["status"], payloads, time.perf_counter() - t0, info)
+        return OracleResult(orc["status"], payloads, time.perf_counter() - t0, info, times)
 
 
 class GaussOracle(_DeconflictOracle):
@@ -220,7 +250,7 @@ class GaussOracle(_DeconflictOracle):
         super().__init__(**kw)
         self.h = h
 
-    def _deconflict(self, sc, psis, rbar):
+    def _deconflict(self, sc, psis, rbar, seed=0):
         _studies_path()
         from benchmark_methods import relax_iso
         M, N = sc.M, sc.N
@@ -258,7 +288,7 @@ class ChainsOracle(_DeconflictOracle):
         self.h, self.alpha, self.link_rho = h, alpha, link_rho
         self.split_rounds, self.mass_split = split_rounds, mass_split
 
-    def _deconflict(self, sc, psis, rbar):
+    def _deconflict(self, sc, psis, rbar, seed=0):
         _studies_path()
         from chain_method import step_targets
         from expand_method import deconflict, split_plane_rounds
@@ -288,37 +318,41 @@ class ChainsOracle(_DeconflictOracle):
 
 
 class GatedTentOracle(_DeconflictOracle):
-    """Gated tent (studies/gated_tent.py): Jowett's mass-weighted tent pushes,
-    each the exact projection onto one pair's clearance set in the kinetic
-    metric, swept Gauss-Seidel and accepted only under sufficient decrease of
-    the merit function Phi (sum of squared metric distances to all clearance
-    sets); halving, then a gradient step, otherwise. Converges to a stationary
-    point of Phi; on convergence every step clears delta + h - tol, and the
-    segment certificate (step-length lemma) is checked before the corridors.
-    h = 10 m is the benchmark setting; no grid refinement inside the oracle."""
+    """Current gated tent with adaptive refinement and certified hard corridors.
+
+    Initial reference planning and allocation remain on the uniform input grid.
+    All final attitude seeds, COT controls and verification use the returned grid.
+    """
 
     name = "tent_gated"
 
-    def __init__(self, h=10.0, mass_weighted=True, budget_s=120.0, **kw):
+    def __init__(self, h=10.0, mass_weighted=True, budget_s=120.0,
+                 window=10, max_refinements=5, max_nodes=2000,
+                 gate_kwargs=None, **kw):
         super().__init__(**kw)
         self.h, self.mass_weighted, self.gate_budget = h, mass_weighted, budget_s
+        self.window, self.max_refinements, self.max_nodes = window, max_refinements, max_nodes
+        self.gate_kwargs = dict(gate_kwargs or {})
+        self.certified_corridors = True
 
-    def _deconflict(self, sc, psis, rbar):
-        _studies_path()
-        from gated_tent import deconflict
-        M = sc.M
-        pairs = [(j, l) for j in range(M) for l in range(j + 1, M)]
-        tgt = {p: sc.delta + self.h for p in pairs}
-        masses = [P.m for P in sc.payloads] if self.mass_weighted else None
-        deltas = [[sc.delta] * M for _ in range(M)]
-        X, info = deconflict(rbar, pairs, tgt, masses=masses, variant="gated",
-                             budget_s=self.gate_budget, deltas=deltas)
-        info = dict(method="tent_gated", h=self.h, **info)
-        if X is None:
-            return None, dict(info, reason=f"gated tent stopped: {info['status']}")
-        if not info["seg_certified"]:
-            return None, dict(info, reason="segment certificate failed (raise h or N)")
-        return [np.asarray(v, float) for v in X], info
+    def _deconflict(self, sc, psis, rbar, seed=0):
+        from .studies.gated_tent import deconflict_refined
+        times = sc.grid()
+        if sc.M == 1:
+            return rbar, dict(method=self.name, status="certified", time_nodes=times,
+                              refinement_levels=0)
+        masses = np.array([P.m for P in sc.payloads]) if self.mass_weighted else np.ones(sc.M)
+        deltas = sc.delta * (1 - np.eye(sc.M))
+        settings = dict(seed=seed, headroom=self.h, budget_s=self.gate_budget,
+                        window=self.window, max_refinements=self.max_refinements,
+                        max_nodes=self.max_nodes)
+        settings.update(self.gate_kwargs)
+        X, times, pinned, gate = deconflict_refined(rbar, times, deltas, masses, **settings)
+        info = dict(method=self.name, h=self.h, time_nodes=times, pinned=pinned,
+                    refinement_levels=gate["refinement_levels"], gate=gate)
+        if gate["status"] != "certified":
+            return None, dict(info, reason=f"gated tent stopped: {gate['status']}")
+        return np.asarray(X, float), info
 
 
 register("gauss", GaussOracle)

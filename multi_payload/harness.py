@@ -65,19 +65,29 @@ def run_task(task):
         prob = oracles.OracleProblem(sc, al["occupied"], task["objective"], task["budget"],
                                      task["seed"], al["tau_refs"])
         res = oracle.solve(prob)
-        info = {k: v for k, v in res.info.items() if k != "refs"}
+        final_times = sc.grid() if res.times is None else np.asarray(res.times, float)
+        sc.with_grid(final_times)  # reject malformed oracle timing before scoring
+        row.update(initial_N=sc.N, N=len(final_times) - 1, time_nodes=final_times.tolist(),
+                   grid_changed=not np.array_equal(final_times, sc.grid()))
+        info = {k: v for k, v in res.info.items() if k not in ("refs", "time_nodes", "pinned")}
         row.update(status=res.status, oracle_time=res.runtime,
                    **{f"info_{k}": v for k, v in _flatten(info).items()})
         if res.status in ("ok", "slack") and all(p is not None for p in res.payloads):
-            v = verify(sc, al["occupied"], dict(payloads=res.payloads), lb, al["J_hat"],
+            v = verify(sc, al["occupied"], dict(payloads=res.payloads, times=final_times), lb, al["J_hat"],
                        objective=task["objective"])
-            row.update(J_final=v["J_final"], total_fuel=v["total_fuel"],
+            row.update(lower_bound=v["lower_bound"], J_hat=v["J_hat"],
+                       initial_lower_bound=lb, initial_J_hat=al["J_hat"],
+                       score=v["score"], score_units=v["score_units"],
+                       total_impulse=v["total_impulse"], total_energy_integral=v["total_energy_integral"],
+                       bounds_applicable=v["bounds_applicable"],
+                       min_separation_time=v["min_separation_time"],
+                       J_final=v["J_final"], total_fuel=v["total_fuel"],
                        total_energy=v["total_energy"], min_separation=v["min_separation"],
                        collision_free=v["collision_free"], terminal_ok=v["all_terminal_ok"],
                        max_V=float(max(p["V"] for p in v["payloads"])),
                        max_slack=float(max(p["max_slack"] for p in v["payloads"])),
                        certificate_ok=v["certificate_ok"],
-                       gap_ratio=v["J_final"] / lb if lb > 0 else None)
+                       gap_ratio=v["J_final"] / lb if lb > 0 and v["bounds_applicable"] else None)
         row["success"] = bool(row.get("collision_free") and row.get("terminal_ok"))
     except Exception as exc:  # recorded, not raised: one bad task must not stop a sweep
         row.update(status="error", error=f"{type(exc).__name__}: {exc}",

@@ -23,7 +23,8 @@ from spacecraft_libraries.new_opts import th_psi_matrix
 
 def psi_list(sc):
     """Velocity rows of the Tschauner-Hempel matrix at every step (shared)."""
-    return [np.asarray(th_psi_matrix(sc.mu, sc.a, sc.e, k * sc.dt))[3:6, :]
+    nodes = sc.grid() if hasattr(sc, "grid") else np.arange(sc.N + 1) * sc.dt
+    return [np.asarray(th_psi_matrix(sc.mu, sc.a, sc.e, nodes[k]))[3:6, :]
             for k in range(sc.N)]
 
 
@@ -49,6 +50,8 @@ def solve_reference(sc, j, waypoints=None, psis=None, solver="CLARABEL", objecti
     Returns dict(ok, r (N+1,3), v (N+1,3), F (N,3), cost, fuel, waypoints).
     """
     N, dt = sc.N, sc.dt
+    if hasattr(sc, "grid") and not np.allclose(np.diff(sc.grid()), dt, rtol=1e-12, atol=1e-9):
+        raise ValueError("Reference SOCP requires a uniform grid; do not use it for refined-grid repair")
     P = sc.payloads[j]
     psis = psi_list(sc) if psis is None else psis
     waypoints = dict(waypoints or {})

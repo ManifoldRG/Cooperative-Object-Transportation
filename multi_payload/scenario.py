@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -52,6 +52,7 @@ class MultiPayloadScenario:
     n_agents: int
     payloads: list = field(default_factory=list)
     meta: dict = field(default_factory=dict)
+    time_nodes: np.ndarray | None = None
 
     @property
     def M(self) -> int:
@@ -61,6 +62,19 @@ class MultiPayloadScenario:
     def dt(self) -> float:
         return self.tf / self.N
 
+    def grid(self):
+        """Validated shared absolute orbital times."""
+        return BoundaryConditions(None, None, self.tf, self.time_nodes).grid(self.N)
+
+    def with_grid(self, times):
+        """Copy scenario timing without changing payloads or the caller's grid."""
+        times = np.asarray(times, float)
+        if times.ndim != 1 or len(times) < 2:
+            raise ValueError("Expected at least two time nodes")
+        updated = replace(self, N=len(times) - 1, time_nodes=times.copy())
+        updated.grid()
+        return updated
+
     def sys_params_for(self, j: int, point_idx=()):
         """SystemParams / BoundaryConditions of payload j with agents at the
         given candidate points (body frame), as used by all COT code."""
@@ -68,7 +82,8 @@ class MultiPayloadScenario:
         rs = [np.asarray(P.points[i], float) for i in sorted(point_idx)]
         sp = SystemParams(mu=self.mu, a=self.a, e=self.e, nu=self.nu,
                           I=np.asarray(P.I, float), m=float(P.m), rs=rs, N=self.N)
-        bc = BoundaryConditions(x0=P.x0, xf=P.xf, tf=self.tf)
+        bc = BoundaryConditions(x0=P.x0, xf=P.xf, tf=self.tf,
+                                time_nodes=None if self.time_nodes is None else self.grid())
         return sp, bc
 
 
@@ -242,6 +257,7 @@ def to_dict(sc: MultiPayloadScenario) -> dict:
     return dict(mu=sc.mu, a=sc.a, e=sc.e, nu=sc.nu, tf=sc.tf, N=sc.N,
                 epsilon=sc.epsilon, delta=sc.delta, n_agents=sc.n_agents,
                 meta=sc.meta,
+                time_nodes=None if sc.time_nodes is None else sc.grid().tolist(),
                 payloads=[dict(m=P.m, I_diag=np.diag(P.I).tolist(),
                                points=P.points.tolist(), x0=sv(P.x0), xf=sv(P.xf))
                           for P in sc.payloads])
@@ -251,11 +267,14 @@ def from_dict(d: dict) -> MultiPayloadScenario:
     st = lambda s: StateVectorLie(**{k: np.asarray(v, float) for k, v in s.items()})
     payloads = [Payload(m=p["m"], I=np.diag(p["I_diag"]), points=np.asarray(p["points"]),
                         x0=st(p["x0"]), xf=st(p["xf"])) for p in d["payloads"]]
-    return MultiPayloadScenario(
+    sc = MultiPayloadScenario(
         mu=d["mu"], a=d["a"], e=d["e"], nu=d["nu"], tf=d["tf"], N=d["N"],
         epsilon=d["epsilon"], delta=d["delta"], n_agents=d["n_agents"],
-        payloads=payloads, meta=d.get("meta", {}))
+        payloads=payloads, meta=d.get("meta", {}),
+        time_nodes=None if d.get("time_nodes") is None else np.asarray(d["time_nodes"], float))
 
+    sc.grid()
+    return sc
 
 def save(sc: MultiPayloadScenario, path) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)

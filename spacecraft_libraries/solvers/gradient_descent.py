@@ -38,8 +38,8 @@ import numpy as np
 
 from .. import new_opts
 from ..data_structures import BoundaryConditions, SystemParams
-from .mppi_core import make_nominal_tau
-from .parametric_oracle import ScenarioOracle, build_inner_parametric  # noqa: F401 (re-export)
+from .parametric_oracle import (  # noqa: F401 (re-export)
+    ScenarioOracle, build_inner_parametric, make_nominal_tau)
 from .socp_inner import solve_inner_socp, envelope_grad_socp
 
 
@@ -128,7 +128,7 @@ def solve_centralized_gd(
         tau, _ = oracle.project(nominal)
         history['n_proj'] += 1
         if tau is None:
-            tau = np.asarray(nominal, dtype=float).reshape(sys_params.N, 3)
+            return nominal, float('inf'), None, 0
 
         # SOCP inner (2026-09-14): the inner problem with fixed tau is an
         # EXACT SOCP - CLARABEL solves it ~15x faster than IPOPT on the
@@ -216,10 +216,10 @@ def solve_centralized_gd(
         raise RuntimeError("gradient descent: every start failed to produce a finite cost")
 
     return _package_gd_result('centralized_gd', tau, J, x_sol, runtime,
-                              history, n_starts, sys_params)
+                              history, n_starts, sys_params, bc)
 
 
-def _package_gd_result(method, tau, J, x_sol, runtime, history, n_starts, sys_params):
+def _package_gd_result(method, tau, J, x_sol, runtime, history, n_starts, sys_params, bc):
 
     # Final trajectory from the best inner solution (r/v pinned by constraints);
     # attitude terminal comes from the projection, checked by the caller.
@@ -239,6 +239,8 @@ def _package_gd_result(method, tau, J, x_sol, runtime, history, n_starts, sys_pa
         'r': r_opt,
         'v': v_opt,
         'cost': float(J),
+        'times': bc.grid(num_steps),
+        'impulse': float(np.linalg.norm(U_opt, axis=2).sum(axis=0) @ np.diff(bc.grid(num_steps))),
         'runtime': runtime,
         'gd': {
             'restarts': n_starts,
